@@ -327,6 +327,25 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
         f.write(f"{now_str} | auto-stopped [{args.session}] | duration={dur_s} | spent={spent_s} | balance={bal_s}\n")
 
 
+def cmd_upload_manifest(args: argparse.Namespace) -> None:
+    base = resolve_colab_cmd(args.colab)
+    if not os.path.isfile(args.local_path):
+        raise FileNotFoundError(args.local_path)
+    res = run_colab(base, ["upload", "-s", args.session, args.local_path, args.remote_path])
+    if res.stdout:
+        sys.stdout.write(res.stdout)
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+    if not args.keep:
+        try:
+            os.remove(args.local_path)
+            print(f"DELETED_LOCAL {args.local_path}")
+        except OSError as e:
+            print(f"WARN: uploaded but failed to delete {args.local_path}: {e}", file=sys.stderr)
+
+
 def cmd_attach(args: argparse.Namespace) -> None:
     base = resolve_colab_cmd(args.colab)
     remote = args.remote_cmd
@@ -335,36 +354,53 @@ def cmd_attach(args: argparse.Namespace) -> None:
     if not remote:
         raise SystemExit("Pass the remote command after `--`, e.g. `-- bash /content/watch_gen.sh`")
 
-    for attempt in range(1, args.retries + 2):
-        ssh_args = ["ssh"]
-        if attempt > 1 or args.force:
-            ssh_args.append("--force")
-        ssh_args += ["-s", args.session, "--"] + remote
-        proc = subprocess.Popen(
-            base + ssh_args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        saw_done = False
-        saw_early_exit = False
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
+    log_fh = None
+    if args.log_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.log_out)), exist_ok=True)
+        log_fh = open(args.log_out, "w", encoding="utf-8")
+
+    try:
+        for attempt in range(1, args.retries + 2):
+            ssh_args = ["ssh"]
+            if attempt > 1 or args.force:
+                ssh_args.append("--force")
+            ssh_args += ["-s", args.session, "--"] + remote
+            proc = subprocess.Popen(
+                base + ssh_args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            saw_done = False
+            saw_early_exit = False
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                if log_fh is not None:
+                    log_fh.write(line)
+                    log_fh.flush()
+                if "=== DONE ===" in line or line.startswith("FILE:"):
+                    saw_done = True
+                if "=== EXITED_EARLY ===" in line:
+                    saw_early_exit = True
+            rc = proc.wait()
+            if rc == 0 or saw_done:
+                return
+            if saw_early_exit or attempt > args.retries:
+                raise SystemExit(rc or 1)
+            msg = f"[colab_session] SSH disconnected (rc={rc}); re-attaching ({attempt}/{args.retries})...\n"
+            sys.stdout.write(msg)
             sys.stdout.flush()
-            if "=== DONE ===" in line or line.startswith("FILE:"):
-                saw_done = True
-            if "=== EXITED_EARLY ===" in line:
-                saw_early_exit = True
-        rc = proc.wait()
-        if rc == 0 or saw_done:
-            return
-        if saw_early_exit or attempt > args.retries:
-            raise SystemExit(rc or 1)
-        print(f"[colab_session] SSH disconnected (rc={rc}); re-attaching ({attempt}/{args.retries})...", flush=True)
-        time.sleep(3)
+            if log_fh is not None:
+                log_fh.write(msg)
+                log_fh.flush()
+            time.sleep(3)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
 
 
 def main() -> None:
@@ -393,10 +429,18 @@ def main() -> None:
     p_ttl.add_argument("--minutes", type=float, default=5.0)
     p_ttl.set_defaults(func=cmd_ttl)
 
+    p_up = sub.add_parser("upload-manifest", help="Upload manifest.json to Colab and immediately delete the local copy")
+    p_up.add_argument("-s", "--session", default="comfy")
+    p_up.add_argument("local_path", help="Local manifest.json path")
+    p_up.add_argument("--remote-path", default="/content/manifest.json")
+    p_up.add_argument("--keep", action="store_true", help="Keep local manifest file after upload")
+    p_up.set_defaults(func=cmd_upload_manifest)
+
     p_att = sub.add_parser("attach", help="Run a single-line colab ssh command with automatic --force re-attach")
     p_att.add_argument("-s", "--session", default="comfy")
     p_att.add_argument("--retries", type=int, default=2)
     p_att.add_argument("--force", action="store_true")
+    p_att.add_argument("--log-out", help="Tee output to a local log file (for recipe.py record-timing --from-log)")
     p_att.add_argument("remote_cmd", nargs=argparse.REMAINDER)
     p_att.set_defaults(func=cmd_attach)
 

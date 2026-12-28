@@ -260,7 +260,11 @@ def submit_and_wait(workflow_path: str, idx: int, total_n: int, port: int, clien
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Single-SSH end-to-end ComfyUI runner for Colab.")
-    ap.add_argument("--manifest", default="/content/manifest.json", help="Download manifest JSON (skipped if absent)")
+    ap.add_argument(
+        "--manifest",
+        default=None,
+        help="Download manifest JSON (omit on warm-session follow-ups to skip downloads)",
+    )
     ap.add_argument(
         "--workflow",
         action="append",
@@ -286,13 +290,15 @@ def main() -> None:
 
     manifest = {}
     if args.manifest and os.path.exists(args.manifest):
-        with open(args.manifest, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
-        if manifest.get("urls") and not args.keep_manifest:
-            try:
-                os.remove(args.manifest)
-            except OSError:
-                pass
+        try:
+            with open(args.manifest, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        finally:
+            if not args.keep_manifest:
+                try:
+                    os.remove(args.manifest)
+                except OSError:
+                    pass
 
     hf_items = manifest.get("hf") or []
     url_items = manifest.get("urls") or []
