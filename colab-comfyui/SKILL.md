@@ -77,19 +77,29 @@ Rather than 5-6 separate `colab ssh` round trips, upload one Python runner (`/co
 4. Submits `POST http://127.0.0.1:8188/prompt` with `{"prompt": <API-format nodes>, "client_id": "..."}`.
 5. Polls `GET http://127.0.0.1:8188/api/history/<prompt_id>` until `status.status_str == "success"`, then prints `FILE: <filename>`.
 
-Launch detached and watch with a keepalive loop in a single SSH call:
+Launch detached and watch with a keepalive loop by uploading a small script (`watch_gen.sh`) and invoking it as a single-line SSH call (avoid multiline inline `colab ssh` arguments — Windows `.cmd` wrappers and `cmd.exe` truncate arguments at the first newline):
 
 ```bash
-colab ssh -s comfy -- bash -lc '
-nohup python /content/run_all.py </dev/null > /content/gen.log 2>&1 &
-PID=$!
+# watch_gen.sh (upload via: colab upload -s comfy watch_gen.sh /content/watch_gen.sh)
+#!/bin/bash
+if ! pgrep -f "/content/run_all.py" >/dev/null 2>&1; then
+  nohup python /content/run_all.py </dev/null > /content/gen.log 2>&1 &
+  PID=$!
+else
+  PID=$(pgrep -f "/content/run_all.py" | head -n 1)
+fi
 for i in $(seq 1 90); do
   if grep -q "^FILE:" /content/gen.log 2>/dev/null; then cat /content/gen.log; exit 0; fi
-  if ! kill -0 $PID 2>/dev/null; then cat /content/gen.log; tail -n 30 /content/comfy.log; exit 1; fi
+  if ! kill -0 "$PID" 2>/dev/null; then cat /content/gen.log; tail -n 30 /content/comfy.log; exit 1; fi
   echo "tick $i | $(tail -n 1 /content/gen.log 2>/dev/null)"
   sleep 10
 done
-exit 2'
+exit 2
+```
+
+```bash
+colab upload -s comfy watch_gen.sh /content/watch_gen.sh
+colab ssh -s comfy -- bash /content/watch_gen.sh
 ```
 
 - Use `/api/system_stats` and `/api/history/<prompt_id>` (unprefixed `/system_stats` and `/history/...` emit deprecation warnings in ComfyUI 0.50+).
