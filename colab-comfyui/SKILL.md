@@ -69,14 +69,17 @@ colab ssh -s comfy -- bash -lc 'set -e; cd /content; \
 
 ## 4. Bundled reusable scripts (`scripts/`) & API workflow
 
-All four scripts under `scripts/` are workflow-agnostic (no hardcoded models, LoRAs, or node IDs):
+All scripts under `scripts/` are workflow- and host-agnostic (stdlib-only locally; no hardcoded recipes, models, node IDs, or machine paths):
 
 | Script | Where it runs | Purpose |
 |---|---|---|
 | `scripts/run_comfy.py` | Colab | Reads optional `/content/manifest.json` (`hf` + `urls`) and one or more `--workflow` JSONs; downloads in parallel (`HF_XET_HIGH_PERFORMANCE=1`) + verifies SHA256 + deletes signed-URL manifest → waits for `uv`/`pip` → starts ComfyUI (or reuses running server) → runs all workflows sequentially → prints `FILE: <relpath>` lines once all finish (supports images, gifs, videos, audio). |
 | `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh` on Windows `.cmd`/`cmd.exe` (which truncates multiline args). |
 | `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
+| `scripts/sweep.py` | Local | Expands any ComfyUI PNG or workflow JSON into a Cartesian parameter/seed grid (`wf_01..wf_NN.json` + `grid.json`) via repeatable `--sweep NODE.KEY=V1,V2,...` and `--seeds N` or `--seed-list S1,S2`. |
+| `scripts/recipe.py` | Local | Saves, lists, inspects, and builds reusable recipes (`workflow.json` + `sources.json`, never storing signed URLs or cookies) under `--recipes-dir` or env `COMFY_RECIPES_DIR` (default `./recipes`); `build` expands seeds/sweeps and optionally resolves Civitai URLs into `manifest.json`. |
 | `scripts/resolve_civitai.py` | Local | Resolves Civitai `modelVersionId`s to `{dest, sha256, url}` entries in `manifest.json` using `--cookie-stdin`, `--cookie-json-stdin`, or `--api-key-env`. |
+| `scripts/civitai_inspect.py` | Local | Best-effort Civitai image inspector (tRPC with public REST fallback): prints prompt, params, linked resources, SHA256, and early-access/Buzz gating flags; optionally exports a `sources.json` skeleton (`--out-sources`) and prompt text (`--out-prompt`). |
 
 Example `manifest.json` (works for both single-checkpoint SDXL via `"subdir": "checkpoints"` and split-weight `Comfy-Org/*` repos with empty `subdir`):
 
@@ -91,6 +94,22 @@ Example `manifest.json` (works for both single-checkpoint SDXL via `"subdir": "c
     {"dest": "loras/example.safetensors", "sha256": "...", "url": "https://..."}
   ]
 }
+```
+
+Typical local prep examples (all paths/names parameterized, zero hardcoding):
+
+```bash
+# 1. Inspect a Civitai reference image (optional cookies via stdin for full tRPC data)
+python scripts/civitai_inspect.py <image-id-or-url> --out-sources sources.json --out-prompt prompt.txt
+
+# 2. Save a proven workflow PNG + sources as a reusable recipe (no expired URLs stored)
+python scripts/recipe.py --recipes-dir <recipes-dir> save <recipe-name> --from prev.png --sources sources.json --hf <repo>:<filename>
+
+# 3. Expand a recipe into N random seeds or a parameter sweep + fresh manifest.json
+python scripts/recipe.py --recipes-dir <recipes-dir> build <recipe-name> -o ./run --count 4 --set-file <node>.text=prompt.txt --resolve-civitai --cookie-json-stdin < cookies.json
+
+# Or sweep any raw PNG/JSON directly without saving a recipe
+python scripts/sweep.py prev.png -o ./run --sweep <node>.strength_model=0.3,0.5,0.7 --seed-list 101,202
 ```
 
 Upload and run in a single keepalive SSH session:
