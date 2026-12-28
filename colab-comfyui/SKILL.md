@@ -63,49 +63,55 @@ colab ssh -s comfy -- bash -lc 'set -e; cd /content; \
 ## 3. Auth-gated Civitai models / LoRAs
 
 - NSFW and restricted Civitai models return `307 /login?reason=download-auth` or `401` when fetched anonymously from Colab. Do not assume Hugging Face mirrors of Civitai creators are open — many are gated (`401 GatedRepoError`).
-- **Fast datacenter download pattern**:
-  1. Using a logged-in browser session, request `https://civitai.red/api/download/models/<versionId>?fileId=<fileId>` with redirects disabled (`allow_redirects=False`) to capture the short-lived signed R2/B2 `Location` URL.
-  2. Upload the signed URLs in a temporary JSON file to Colab, `curl -fsSL` directly inside Colab (100-500 MB LoRAs finish in seconds, avoiding local upload bottlenecks), and immediately delete the temporary URL file both locally and on Colab.
-  3. Verify each downloaded file's SHA256 against `GET https://civitai.red/api/v1/model-versions/<versionId>` (`files[0].hashes.SHA256`).
+- **Fast datacenter download pattern** using bundled `scripts/resolve_civitai.py`:
+  1. Pipe cookies (raw `Cookie` header via `--cookie-stdin`, or cookie JSON array/wrapper via `--cookie-json-stdin`) or set `--api-key-env CIVITAI_API_KEY` into `scripts/resolve_civitai.py -v <versionId> --manifest manifest.json`. It infers the `models/<subdir>/` path from Civitai's model type (override with `-v <id>:<subdir>`), records the official SHA256, and resolves short-lived signed R2/B2 `Location` URLs without printing secrets.
+  2. Upload `manifest.json` to Colab (`run_comfy.py` downloads them in parallel with `curl -fsSL`, verifies SHA256, and immediately deletes `/content/manifest.json`); delete the local `manifest.json` right after uploading.
 
-## 4. Single end-to-end runner & API workflow
+## 4. Bundled reusable scripts (`scripts/`) & API workflow
 
-Rather than 5-6 separate `colab ssh` round trips, upload one Python runner (`/content/run_all.py`) that:
-1. Downloads models & LoRAs in parallel (and verifies SHA256).
-2. Waits until `/content/pip.log` shows completion and `pip` has exited.
-3. Starts ComfyUI (`python main.py --listen 127.0.0.1 --port 8188`, `stdin=DEVNULL`, `start_new_session=True`) if port `:8188` is not listening, and polls `GET http://127.0.0.1:8188/api/system_stats`.
-4. Submits `POST http://127.0.0.1:8188/prompt` with `{"prompt": <API-format nodes>, "client_id": "..."}`.
-5. Polls `GET http://127.0.0.1:8188/api/history/<prompt_id>` until `status.status_str == "success"`, then prints `FILE: <filename>`.
+All four scripts under `scripts/` are workflow-agnostic (no hardcoded models, LoRAs, or node IDs):
 
-Launch detached and watch with a keepalive loop by uploading a small script (`watch_gen.sh`) and invoking it as a single-line SSH call (avoid multiline inline `colab ssh` arguments — Windows `.cmd` wrappers and `cmd.exe` truncate arguments at the first newline):
+| Script | Where it runs | Purpose |
+|---|---|---|
+| `scripts/run_comfy.py` | Colab | Reads `/content/manifest.json` (`hf` + `urls`) and `/content/workflow.json`; downloads in parallel + verifies SHA256 + deletes signed-URL manifest → waits for `pip` → starts ComfyUI → submits `/prompt` → polls `/api/history/<id>` → prints `FILE: <relpath>` (supports images, gifs, videos, audio). |
+| `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh` on Windows `.cmd`/`cmd.exe` (which truncates multiline args). |
+| `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
+| `scripts/resolve_civitai.py` | Local | Resolves Civitai `modelVersionId`s to `{dest, sha256, url}` entries in `manifest.json` using `--cookie-stdin`, `--cookie-json-stdin`, or `--api-key-env`. |
 
-```bash
-# watch_gen.sh (upload via: colab upload -s comfy watch_gen.sh /content/watch_gen.sh)
-#!/bin/bash
-if ! pgrep -f "/content/run_all.py" >/dev/null 2>&1; then
-  nohup python /content/run_all.py </dev/null > /content/gen.log 2>&1 &
-  PID=$!
-else
-  PID=$(pgrep -f "/content/run_all.py" | head -n 1)
-fi
-for i in $(seq 1 90); do
-  if grep -q "^FILE:" /content/gen.log 2>/dev/null; then cat /content/gen.log; exit 0; fi
-  if ! kill -0 "$PID" 2>/dev/null; then cat /content/gen.log; tail -n 30 /content/comfy.log; exit 1; fi
-  echo "tick $i | $(tail -n 1 /content/gen.log 2>/dev/null)"
-  sleep 10
-done
-exit 2
+Example `manifest.json` (works for both single-checkpoint SDXL via `"subdir": "checkpoints"` and split-weight `Comfy-Org/*` repos with empty `subdir`):
+
+```json
+{
+  "hf": [
+    {"repo": "Comfy-Org/Krea-2", "filename": "diffusion_models/krea2_turbo_int8_convrot.safetensors"},
+    {"repo": "Comfy-Org/Krea-2", "filename": "text_encoders/qwen3vl_4b_int8_convrot.safetensors"},
+    {"repo": "Comfy-Org/Krea-2", "filename": "vae/qwen_image_vae.safetensors"}
+  ],
+  "urls": [
+    {"dest": "loras/example.safetensors", "sha256": "...", "url": "https://..."}
+  ]
+}
 ```
 
+Upload and run in a single keepalive SSH session:
+
 ```bash
-colab upload -s comfy watch_gen.sh /content/watch_gen.sh
+colab upload -s comfy manifest.json /content/manifest.json
+rm -f manifest.json
+colab upload -s comfy workflow.json /content/workflow.json
+colab upload -s comfy scripts/run_comfy.py /content/run_comfy.py
+colab upload -s comfy scripts/watch_gen.sh /content/watch_gen.sh
 colab ssh -s comfy -- bash /content/watch_gen.sh
 ```
 
 - Use `/api/system_stats` and `/api/history/<prompt_id>` (unprefixed `/system_stats` and `/history/...` emit deprecation warnings in ComfyUI 0.50+).
-- A naive `grep -q node_errors` false-triggers on `"node_errors": {}` in the queued response; check `bool(resp.get("node_errors"))` in Python instead.
+- A naive `grep -q node_errors` false-triggers on `"node_errors": {}` in the queued response; `run_comfy.py` checks `bool(resp.get("node_errors"))`.
 - **Finding exact nodes for new architectures**: check `Comfy-Org/workflow_templates` on GitHub (`templates/*.json`; modern templates store the actual node graph inside `definitions.subgraphs`) to confirm exact `CLIPLoader` `type` (e.g. `krea2`, `moss_image`), latent node, and conditioning/guidance nodes without trial and error.
-- **Re-running with a new seed from an existing ComfyUI PNG**: ComfyUI embeds the full API-format workflow JSON in the PNG `tEXt` chunk (`prompt` key). Extract it with Python `struct` + `json` and mutate only `seed` and `filename_prefix`.
+- **Re-running with a new seed or prompt from an existing ComfyUI PNG**:
+  ```bash
+  python scripts/png_workflow.py prev.png --inspect
+  python scripts/png_workflow.py prev.png --random-seed --prefix my_run --set-file 8.text=prompt.txt -o workflow.json
+  ```
 - UI-exported workflow JSON (`nodes`/`links`) is NOT API format; ask for "Save (API Format)".
 - ComfyUI writes `SaveImage` output to `/content/ComfyUI/output/<filename>`; download with `colab download -s comfy /content/ComfyUI/output/<filename> <local>`.
 - Optional public UI: cloudflared `tunnel --url http://127.0.0.1:8188` (Easy-Colab step 8); not needed for CLI API work.
