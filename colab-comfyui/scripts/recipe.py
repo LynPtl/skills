@@ -1,28 +1,44 @@
 #!/usr/bin/env python3
-"""Workflow-agnostic recipe manager for ComfyUI runs.
+"""Workflow-agnostic recipe and works manager for ComfyUI runs.
 
-Stores reusable recipes (workflow.json + sources.json with HF repos and Civitai
-version IDs — never signed URLs or cookies) under `--recipes-dir` or env
-`COMFY_RECIPES_DIR` (default: `./recipes`). Expands any recipe into a ready-to-
-upload batch directory of workflows + optional freshly resolved manifest.json.
+Stores reusable recipes (workflow.json + sources.json + optional preview.png —
+never signed URLs or cookies) under `--recipes-dir` or env `COMFY_RECIPES_DIR`
+(default: `./recipes`), paired with generated works under `--outputs-dir/<name>/`
+or env `COMFY_OUTPUTS_DIR` (default: `./outputs`).
 """
 
 import argparse
+import datetime
 import json
 import os
+import re
+import shutil
+import struct
 import sys
 
 from png_workflow import inspect_workflow, load_workflow
 from resolve_civitai import parse_cookie_header, resolve_one
 from sweep import expand_workflows
 
+KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
 
 def default_recipes_dir() -> str:
     return os.environ.get("COMFY_RECIPES_DIR") or os.path.join(os.getcwd(), "recipes")
 
 
+def default_outputs_dir() -> str:
+    return os.environ.get("COMFY_OUTPUTS_DIR") or os.path.join(os.getcwd(), "outputs")
+
+
+def validate_recipe_name(name: str) -> None:
+    if not KEBAB_RE.match(name):
+        raise ValueError(
+            f"Invalid recipe name '{name}': use lowercase ASCII kebab-case (<base>-<style-or-purpose>[-variant], e.g. sdxl-anime)"
+        )
+
+
 def parse_hf_spec(spec: str) -> dict:
-    # Format: REPO:FILENAME[:SUBDIR]
     parts = spec.split(":")
     if len(parts) < 2:
         raise ValueError(f"Expected REPO:FILENAME[:SUBDIR], got: {spec}")
@@ -33,14 +49,70 @@ def parse_hf_spec(spec: str) -> dict:
 
 
 def parse_civitai_spec(spec: str) -> dict:
-    # Format: VERSION_ID[:SUBDIR]
     if ":" in spec:
         vid_s, subdir = spec.split(":", 1)
         return {"versionId": int(vid_s), "subdir": subdir.strip("/")}
     return {"versionId": int(spec)}
 
 
+def read_png_summary(path: str) -> dict:
+    info = {"file": os.path.basename(path), "bytes": os.path.getsize(path)}
+    try:
+        with open(path, "rb") as f:
+            if f.read(8) != b"\x89PNG\r\n\x1a\n":
+                return info
+            while True:
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                length, ctype = struct.unpack(">I4s", hdr)
+                data = f.read(length)
+                f.read(4)
+                if ctype == b"IHDR" and len(data) >= 8:
+                    w, h = struct.unpack(">II", data[:8])
+                    info["size"] = f"{w}x{h}"
+                elif ctype == b"tEXt":
+                    key, val = data.split(b"\x00", 1)
+                    if key == b"prompt":
+                        wf = json.loads(val.decode("utf-8"))
+                        seeds = []
+                        prompts = []
+                        for node in wf.values():
+                            ins = node.get("inputs", {})
+                            for sk in ("seed", "noise_seed"):
+                                if isinstance(ins.get(sk), int):
+                                    seeds.append(ins[sk])
+                            if node.get("class_type") == "CLIPTextEncode" and isinstance(ins.get("text"), str):
+                                t = ins["text"].strip()
+                                if t:
+                                    prompts.append(t)
+                        if seeds:
+                            info["seed"] = seeds[0]
+                        if prompts:
+                            # Longest text block is typically the positive prompt
+                            pos = max(prompts, key=len).replace("\n", " ")
+                            info["prompt"] = pos[:90] + ("..." if len(pos) > 90 else "")
+    except Exception:
+        pass
+    return info
+
+
+def list_work_files(outputs_dir: str, name: str) -> list[str]:
+    wdir = os.path.join(outputs_dir, name)
+    if not os.path.isdir(wdir):
+        return []
+    files = [
+        os.path.join(wdir, fn)
+        for fn in os.listdir(wdir)
+        if fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".mp4", ".gif"))
+        and os.path.isfile(os.path.join(wdir, fn))
+    ]
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return files
+
+
 def cmd_save(args: argparse.Namespace) -> None:
+    validate_recipe_name(args.name)
     rdir = os.path.join(args.recipes_dir, args.name)
     os.makedirs(rdir, exist_ok=True)
 
@@ -57,7 +129,6 @@ def cmd_save(args: argparse.Namespace) -> None:
 
     sources.setdefault("hf", [])
     sources.setdefault("civitai", [])
-    # Never persist signed URLs inside a saved recipe
     sources.pop("urls", None)
 
     for s in args.hf:
@@ -66,10 +137,20 @@ def cmd_save(args: argparse.Namespace) -> None:
         sources["civitai"].append(parse_civitai_spec(s))
     if args.note:
         sources["note"] = args.note
+    if args.tag:
+        existing = sources.get("tags") or []
+        for t in args.tag:
+            if t not in existing:
+                existing.append(t)
+        sources["tags"] = existing
 
     src_path = os.path.join(rdir, "sources.json")
     with open(src_path, "w", encoding="utf-8") as f:
         json.dump(sources, f, ensure_ascii=False, indent=2)
+
+    preview_src = args.preview or (args.source if args.source.lower().endswith(".png") else None)
+    if preview_src and os.path.isfile(preview_src):
+        shutil.copy2(preview_src, os.path.join(rdir, "preview.png"))
 
     print(f"SAVED recipe '{args.name}' -> {rdir} (hf={len(sources['hf'])}, civitai={len(sources['civitai'])})")
 
@@ -93,7 +174,12 @@ def cmd_list(args: argparse.Namespace) -> None:
             hf_n = len(s.get("hf") or [])
             civ_n = len(s.get("civitai") or [])
             note = s.get("note") or ""
-        print(f"{name:<24} hf={hf_n} civitai={civ_n}  {note}")
+        works = list_work_files(args.outputs_dir, name)
+        latest = "-"
+        if works:
+            ts = datetime.datetime.fromtimestamp(os.path.getmtime(works[0]))
+            latest = ts.strftime("%Y-%m-%d %H:%M")
+        print(f"{name:<24} hf={hf_n} civitai={civ_n} works={len(works):<3} latest={latest:<16}  {note}")
 
 
 def cmd_show(args: argparse.Namespace) -> None:
@@ -103,8 +189,53 @@ def cmd_show(args: argparse.Namespace) -> None:
     if os.path.exists(src_path):
         print("=== sources.json ===")
         print(open(src_path, "r", encoding="utf-8").read().strip())
+    works = list_work_files(args.outputs_dir, args.name)
+    print(f"=== works ({len(works)}) ===")
+    for p in works[:10]:
+        s = read_png_summary(p)
+        print(f"  {s['file']}  {s.get('size', '?')}  seed={s.get('seed', '?')}")
+    if len(works) > 10:
+        print(f"  ... (+{len(works) - 10} more; run `recipe.py works {args.name}`)")
     print("=== workflow nodes ===")
     inspect_workflow(wf)
+
+
+def cmd_works(args: argparse.Namespace) -> None:
+    works = list_work_files(args.outputs_dir, args.name)
+    if not works:
+        print(f"No works found in {os.path.join(args.outputs_dir, args.name)}")
+        return
+    print(f"Recipe '{args.name}' works ({len(works)}) in {os.path.join(args.outputs_dir, args.name)}:")
+    for p in works:
+        s = read_png_summary(p)
+        mtime = datetime.datetime.fromtimestamp(os.path.getmtime(p)).strftime("%Y-%m-%d %H:%M")
+        prompt_part = f"  {s['prompt']}" if s.get("prompt") else ""
+        print(f"  {mtime}  {s['file']:<32}  {s.get('size', '?'):<10}  seed={str(s.get('seed', '?')):<11}{prompt_part}")
+
+
+def cmd_archive(args: argparse.Namespace) -> None:
+    rdir = os.path.join(args.recipes_dir, args.name)
+    if not os.path.isdir(rdir):
+        raise RuntimeError(f"Recipe '{args.name}' does not exist in {args.recipes_dir}")
+    dest_dir = os.path.join(args.outputs_dir, args.name)
+    os.makedirs(dest_dir, exist_ok=True)
+    moved = []
+    for src in args.files:
+        if not os.path.isfile(src):
+            raise FileNotFoundError(src)
+        dst = os.path.join(dest_dir, os.path.basename(src))
+        if os.path.abspath(src) == os.path.abspath(dst):
+            moved.append(dst)
+            continue
+        if args.copy:
+            shutil.copy2(src, dst)
+        else:
+            shutil.move(src, dst)
+        moved.append(dst)
+    if args.as_preview and moved:
+        shutil.copy2(moved[0], os.path.join(rdir, "preview.png"))
+    verb = "COPIED" if args.copy else "ARCHIVED"
+    print(f"{verb} {len(moved)} file(s) -> {dest_dir}")
 
 
 def cmd_build(args: argparse.Namespace) -> None:
@@ -170,25 +301,39 @@ def cmd_build(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Save, inspect, and expand reusable ComfyUI workflow recipes.")
+    ap = argparse.ArgumentParser(description="Save, inspect, build, and archive ComfyUI workflow recipes and works.")
     ap.add_argument("--recipes-dir", default=default_recipes_dir(), help="Recipes root (or env COMFY_RECIPES_DIR)")
+    ap.add_argument("--outputs-dir", default=default_outputs_dir(), help="Outputs root (or env COMFY_OUTPUTS_DIR)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_save = sub.add_parser("save", help="Save a workflow PNG/JSON and its model sources as a recipe")
-    p_save.add_argument("name", help="Recipe name")
+    p_save.add_argument("name", help="Recipe name (<base>-<style-or-purpose>[-variant], lowercase ASCII kebab-case)")
     p_save.add_argument("--from", dest="source", required=True, help="Source ComfyUI PNG or API workflow JSON")
     p_save.add_argument("--sources", help="Optional sources.json file to copy")
     p_save.add_argument("--hf", action="append", default=[], metavar="REPO:FILENAME[:SUBDIR]", help="HF file entry; repeatable")
     p_save.add_argument("--civitai", action="append", default=[], metavar="VERSION_ID[:SUBDIR]", help="Civitai version entry; repeatable")
-    p_save.add_argument("--note", help="Short human note for the recipe")
+    p_save.add_argument("--preview", help="Optional preview PNG path (defaults to --from if PNG)")
+    p_save.add_argument("--tag", action="append", default=[], help="Optional tag; repeatable")
+    p_save.add_argument("--note", help="Short human note for the recipe (any language)")
     p_save.set_defaults(func=cmd_save)
 
-    p_list = sub.add_parser("list", help="List saved recipes")
+    p_list = sub.add_parser("list", help="List saved recipes with work counts and latest timestamps")
     p_list.set_defaults(func=cmd_list)
 
-    p_show = sub.add_parser("show", help="Show a recipe's sources and workflow nodes")
+    p_show = sub.add_parser("show", help="Show a recipe's sources, recent works, and workflow nodes")
     p_show.add_argument("name")
     p_show.set_defaults(func=cmd_show)
+
+    p_works = sub.add_parser("works", help="List all archived works for a recipe with PNG metadata")
+    p_works.add_argument("name")
+    p_works.set_defaults(func=cmd_works)
+
+    p_arch = sub.add_parser("archive", help="Move (or copy) output images into <outputs-dir>/<name>/")
+    p_arch.add_argument("name", help="Target recipe name")
+    p_arch.add_argument("files", nargs="+", help="Image/video file paths to archive")
+    p_arch.add_argument("--copy", action="store_true", help="Copy instead of moving files")
+    p_arch.add_argument("--as-preview", action="store_true", help="Also copy the first file as recipe preview.png")
+    p_arch.set_defaults(func=cmd_archive)
 
     p_build = sub.add_parser("build", help="Expand a recipe into a ready-to-upload batch directory")
     p_build.add_argument("name")

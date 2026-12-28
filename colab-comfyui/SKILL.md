@@ -77,7 +77,7 @@ All scripts under `scripts/` are workflow- and host-agnostic (stdlib-only locall
 | `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh` on Windows `.cmd`/`cmd.exe` (which truncates multiline args). |
 | `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
 | `scripts/sweep.py` | Local | Expands any ComfyUI PNG or workflow JSON into a Cartesian parameter/seed grid (`wf_01..wf_NN.json` + `grid.json`) via repeatable `--sweep NODE.KEY=V1,V2,...` and `--seeds N` or `--seed-list S1,S2`. |
-| `scripts/recipe.py` | Local | Saves, lists, inspects, and builds reusable recipes (`workflow.json` + `sources.json`, never storing signed URLs or cookies) under `--recipes-dir` or env `COMFY_RECIPES_DIR` (default `./recipes`); `build` expands seeds/sweeps and optionally resolves Civitai URLs into `manifest.json`. |
+| `scripts/recipe.py` | Local | Saves, lists, inspects, builds, and archives reusable recipes and their outputs (`--recipes-dir` / `COMFY_RECIPES_DIR` paired with `--outputs-dir` / `COMFY_OUTPUTS_DIR`); enforces kebab-case naming, never stores signed URLs or cookies, and tracks per-recipe works (`list`, `works`, `archive`). |
 | `scripts/resolve_civitai.py` | Local | Resolves Civitai `modelVersionId`s to `{dest, sha256, url}` entries in `manifest.json` using `--cookie-stdin`, `--cookie-json-stdin`, or `--api-key-env`. |
 | `scripts/civitai_inspect.py` | Local | Best-effort Civitai image inspector (tRPC with public REST fallback): prints prompt, params, linked resources, SHA256, and early-access/Buzz gating flags; optionally exports a `sources.json` skeleton (`--out-sources`) and prompt text (`--out-prompt`). |
 
@@ -108,9 +108,29 @@ python scripts/recipe.py --recipes-dir <recipes-dir> save <recipe-name> --from p
 # 3. Expand a recipe into N random seeds or a parameter sweep + fresh manifest.json
 python scripts/recipe.py --recipes-dir <recipes-dir> build <recipe-name> -o ./run --count 4 --set-file <node>.text=prompt.txt --resolve-civitai --cookie-json-stdin < cookies.json
 
+# 4. Archive downloaded outputs under <outputs-dir>/<recipe-name>/ and inspect works
+python scripts/recipe.py --recipes-dir <recipes-dir> --outputs-dir <outputs-dir> archive <recipe-name> out_1.png out_2.png
+python scripts/recipe.py --recipes-dir <recipes-dir> --outputs-dir <outputs-dir> list
+python scripts/recipe.py --recipes-dir <recipes-dir> --outputs-dir <outputs-dir> works <recipe-name>
+
 # Or sweep any raw PNG/JSON directly without saving a recipe
 python scripts/sweep.py prev.png -o ./run --sweep <node>.strength_model=0.3,0.5,0.7 --seed-list 101,202
 ```
+
+### Recipes, naming, and output layout
+
+Keep personal recipe data and outputs in your own workspace (never inside the skill repo), paired by matching `<recipe-name>` directories:
+
+```text
+<recipes-dir>/<recipe-name>/{workflow.json, sources.json, preview.png}
+<outputs-dir>/<recipe-name>/*.png   (plus _unsorted/ for ad-hoc runs)
+```
+
+- **Naming convention**: `<base>-<style-or-purpose>[-variant]` in lowercase ASCII kebab-case (`a-z0-9-`, e.g. `sdxl-anime`, `flux-editorial-photo`, `krea2-painterly`).
+  - Lead with the **base model family** so directories group by VRAM/architecture and show which recipes can share a warm session.
+  - Name the second part after **visual style or capability**, not a one-off subject/character (so reusing the same style for new scenes stays clean).
+  - Keep names pure ASCII kebab-case (safe across Windows PowerShell, Bash, and `filename_prefix`); put localized/human descriptions in `sources.json`'s `note` field.
+- **Reuse vs. new recipe**: changing prompt, seed, or aspect ratio reuses the **same recipe** (outputs go into the same `<outputs-dir>/<recipe-name>/`); swapping the base model or adding/removing core style LoRAs gets a **new recipe** (add `-v2` / `-soft` for variants).
 
 Upload and run in a single keepalive SSH session:
 
