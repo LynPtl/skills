@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Generic end-to-end ComfyUI runner for Google Colab sessions.
+"""Generic, single-SSH end-to-end ComfyUI runner for Google Colab sessions.
 
-Reads an optional manifest JSON (HF models + optional signed URLs) and one or
-more API-format ComfyUI workflow JSONs, downloads missing assets in parallel
-(verifying SHA256), waits for pip/uv installation if running, starts ComfyUI if
-not already listening, submits workflows sequentially in the warm session, and
-prints `FILE: <relpath>` lines once all jobs finish.
+Handles the entire Colab-side lifecycle in one process:
+  1. Clones ComfyUI if absent and creates standard model subdirectories.
+  2. Runs `uv pip install --system -r requirements.txt` (falling back to pip)
+     IN PARALLEL with downloading HF models (`HF_XET_HIGH_PERFORMANCE=1`) and
+     signed-URL assets (`curl -fsSL` + SHA256 verify; manifest deleted right
+     after reading if it contained signed URLs).
+  3. Starts ComfyUI on 127.0.0.1:<port> (or reuses an already-listening server).
+  4. Optionally launches a detached `cloudflared` quick tunnel (`--webui`) and
+     prints `WEBUI_URL: https://...trycloudflare.com` without occupying SSH.
+  5. Submits one or more `--workflow` API JSONs sequentially in the warm session
+     and prints `FILE: <relpath>` lines once all jobs finish.
 """
 
 import argparse
@@ -13,6 +19,8 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -26,6 +34,45 @@ def sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest().lower()
+
+
+def ensure_comfy_cloned(comfy_dir: str, t0: float) -> None:
+    if not os.path.isdir(comfy_dir):
+        print(f"CLONE_START {comfy_dir}", flush=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI", comfy_dir],
+            check=True,
+        )
+        print(f"CLONE_DONE total={time.time() - t0:.1f}s", flush=True)
+    for sub in ("checkpoints", "diffusion_models", "text_encoders", "vae", "loras"):
+        os.makedirs(os.path.join(comfy_dir, "models", sub), exist_ok=True)
+
+
+def install_deps(comfy_dir: str, pip_log: str, t0: float) -> None:
+    marker = os.path.join(comfy_dir, ".deps_installed")
+    if os.path.exists(marker):
+        print(f"DEPS_SKIP total={time.time() - t0:.1f}s", flush=True)
+        return
+    req_file = os.path.join(comfy_dir, "requirements.txt")
+    ts = time.time()
+    print("DEPS_START", flush=True)
+    cmd = (
+        f"(command -v uv >/dev/null 2>&1 || pip install -q uv) && "
+        f"uv pip install --system -r '{req_file}'"
+    )
+    with open(pip_log, "wb") as lf:
+        rc = subprocess.run(["bash", "-lc", cmd], stdout=lf, stderr=subprocess.STDOUT).returncode
+    if rc != 0:
+        # Fallback to plain pip if uv fails for any reason
+        with open(pip_log, "ab") as lf:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", req_file],
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+    open(marker, "w").close()
+    print(f"DEPS_DONE dt={time.time() - ts:.1f}s total={time.time() - t0:.1f}s", flush=True)
 
 
 def download_hf(item: dict, models_dir: str, t0: float) -> None:
@@ -81,38 +128,6 @@ def download_url(item: dict, models_dir: str, t0: float) -> None:
     print(f"URL_OK {dest} {sz} dt={time.time() - ts:.1f}s total={time.time() - t0:.1f}s", flush=True)
 
 
-def wait_for_pip(pip_log: str, t0: float, timeout_s: int = 600) -> None:
-    if not pip_log or not os.path.exists(pip_log):
-        return
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        txt = open(pip_log, errors="ignore").read()
-        done_marker = any(
-            m in txt
-            for m in (
-                "UV_PIP_DONE",
-                "Installed ",
-                "Audited ",
-                "Successfully installed",
-                "Requirement already satisfied",
-            )
-        )
-        installer_alive = (
-            subprocess.run(
-                ["pgrep", "-f", "(uv pip|pip install).*ComfyUI/requirements\\.txt"],
-                capture_output=True,
-            ).returncode
-            == 0
-        )
-        if done_marker and not installer_alive:
-            print(f"PIP_READY total={time.time() - t0:.1f}s", flush=True)
-            return
-        if not installer_alive and ("ERROR:" in txt or "error:" in txt or "Traceback" in txt):
-            raise RuntimeError(f"Dependency install failed; check {pip_log}")
-        time.sleep(2)
-    raise RuntimeError(f"Timed out waiting for dependency install ({pip_log})")
-
-
 def ensure_comfy_running(comfy_dir: str, comfy_log: str, port: int, t0: float) -> None:
     base_url = f"http://127.0.0.1:{port}"
     listening = (
@@ -143,6 +158,47 @@ def ensure_comfy_running(comfy_dir: str, comfy_log: str, port: int, t0: float) -
         except Exception:
             time.sleep(2)
     raise RuntimeError(f"ComfyUI did not become ready on port {port}")
+
+
+def start_webui_tunnel(port: int, tunnel_log: str, t0: float) -> None:
+    if os.path.exists(tunnel_log):
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", open(tunnel_log, errors="ignore").read())
+        alive = subprocess.run(["pgrep", "-f", "cloudflared tunnel"], capture_output=True).returncode == 0
+        if m and alive:
+            print(f"WEBUI_URL: {m.group(0)}", flush=True)
+            return
+
+    cf_bin = shutil.which("cloudflared") or "/usr/local/bin/cloudflared"
+    if not os.path.exists(cf_bin):
+        subprocess.run(
+            [
+                "curl",
+                "-fsSL",
+                "-o",
+                cf_bin,
+                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+            ],
+            check=True,
+        )
+        os.chmod(cf_bin, 0o755)
+
+    with open(tunnel_log, "wb") as lf:
+        subprocess.Popen(
+            [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    for _ in range(30):
+        if os.path.exists(tunnel_log):
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", open(tunnel_log, errors="ignore").read())
+            if m:
+                print(f"WEBUI_URL: {m.group(0)} total={time.time() - t0:.1f}s", flush=True)
+                return
+        time.sleep(1)
+    print("WARN: cloudflared tunnel started but URL not detected within 30s", flush=True)
 
 
 def submit_and_wait(workflow_path: str, idx: int, total_n: int, port: int, client_id: str, t0: float) -> list:
@@ -203,7 +259,7 @@ def submit_and_wait(workflow_path: str, idx: int, total_n: int, port: int, clien
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Run one or more ComfyUI API workflows on Colab.")
+    ap = argparse.ArgumentParser(description="Single-SSH end-to-end ComfyUI runner for Colab.")
     ap.add_argument("--manifest", default="/content/manifest.json", help="Download manifest JSON (skipped if absent)")
     ap.add_argument(
         "--workflow",
@@ -212,15 +268,20 @@ def main() -> None:
     )
     ap.add_argument("--comfy-dir", default="/content/ComfyUI", help="ComfyUI installation directory")
     ap.add_argument("--comfy-log", default="/content/comfy.log", help="ComfyUI server log path")
-    ap.add_argument("--pip-log", default="/content/pip.log", help="Background pip/uv install log to wait on")
+    ap.add_argument("--pip-log", default="/content/pip.log", help="Dependency install log path")
     ap.add_argument("--port", type=int, default=8188)
     ap.add_argument("--workers", type=int, default=4, help="Parallel download threads")
     ap.add_argument("--client-id", default="colab-comfyui")
+    ap.add_argument("--webui", action="store_true", help="Expose ComfyUI WebUI via a detached cloudflared quick tunnel")
+    ap.add_argument("--tunnel-log", default="/content/tunnel.log")
+    ap.add_argument("--skip-deps", action="store_true", help="Skip uv/pip install (e.g. warm session)")
     ap.add_argument("--keep-manifest", action="store_true", help="Do not delete manifest after reading URLs")
     args = ap.parse_args()
 
     workflows = args.workflow or ["/content/workflow.json"]
     t0 = time.time()
+
+    ensure_comfy_cloned(args.comfy_dir, t0)
     models_dir = os.path.join(args.comfy_dir, "models")
 
     manifest = {}
@@ -235,17 +296,26 @@ def main() -> None:
 
     hf_items = manifest.get("hf") or []
     url_items = manifest.get("urls") or []
-    if hf_items or url_items:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-            futs = [ex.submit(download_url, x, models_dir, t0) for x in url_items] + [
-                ex.submit(download_hf, x, models_dir, t0) for x in hf_items
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                fut.result()
-        print(f"ALL_DOWNLOADS_DONE total={time.time() - t0:.1f}s", flush=True)
 
-    wait_for_pip(args.pip_log, t0)
+    # Run uv pip install IN PARALLEL with all HF and signed-URL downloads
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, args.workers + 1)) as ex:
+        futs = []
+        if not args.skip_deps:
+            futs.append(ex.submit(install_deps, args.comfy_dir, args.pip_log, t0))
+        for x in url_items:
+            futs.append(ex.submit(download_url, x, models_dir, t0))
+        for x in hf_items:
+            futs.append(ex.submit(download_hf, x, models_dir, t0))
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+
+    if hf_items or url_items or not args.skip_deps:
+        print(f"BOOTSTRAP_DONE total={time.time() - t0:.1f}s", flush=True)
+
     ensure_comfy_running(args.comfy_dir, args.comfy_log, args.port, t0)
+
+    if args.webui:
+        start_webui_tunnel(args.port, args.tunnel_log, t0)
 
     all_files = []
     for idx, wf in enumerate(workflows, 1):
