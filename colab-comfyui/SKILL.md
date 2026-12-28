@@ -48,11 +48,11 @@ Community reference: https://github.com/CodeyNotFound/comfyui-Easy-Colab (notebo
 colab ssh -s comfy -- bash -lc 'set -e; cd /content; \
   [ -d ComfyUI ] || git clone --depth 1 https://github.com/comfyanonymous/ComfyUI /content/ComfyUI; \
   mkdir -p /content/ComfyUI/models/{checkpoints,diffusion_models,text_encoders,vae,loras}; \
-  nohup pip install -r /content/ComfyUI/requirements.txt </dev/null > /content/pip.log 2>&1 & \
-  echo CLONE_AND_PIP_STARTED'
+  nohup bash -lc "(command -v uv >/dev/null || pip install -q uv) && uv pip install --system -r /content/ComfyUI/requirements.txt && echo UV_PIP_DONE" </dev/null > /content/pip.log 2>&1 & \
+  echo CLONE_AND_UV_PIP_STARTED'
 ```
 
-- Colab already has torch/torchvision (2.14.1+cu130 / 0.29.1); unpinned `torch`/`torchvision` requirements are left alone. `pip install` takes ~1-4 min.
+- Colab already has torch/torchvision (2.14.1+cu130 / 0.29.1) and `uv` preinstalled; `uv pip install --system` installs ComfyUI's ~27 remaining deps in ~35 s (vs ~1-3 min with `pip`).
 - **SDXL single checkpoints**: download to `/content/ComfyUI/models/checkpoints/`.
 - **Modern split-weight DiT models (Krea 2, MOSS Image, Flux, Qwen)**:
   - Place files in `models/diffusion_models/`, `models/text_encoders/`, `models/vae/`, and `models/loras/`.
@@ -73,7 +73,7 @@ All four scripts under `scripts/` are workflow-agnostic (no hardcoded models, Lo
 
 | Script | Where it runs | Purpose |
 |---|---|---|
-| `scripts/run_comfy.py` | Colab | Reads `/content/manifest.json` (`hf` + `urls`) and `/content/workflow.json`; downloads in parallel + verifies SHA256 + deletes signed-URL manifest → waits for `pip` → starts ComfyUI → submits `/prompt` → polls `/api/history/<id>` → prints `FILE: <relpath>` (supports images, gifs, videos, audio). |
+| `scripts/run_comfy.py` | Colab | Reads optional `/content/manifest.json` (`hf` + `urls`) and one or more `--workflow` JSONs; downloads in parallel (`HF_XET_HIGH_PERFORMANCE=1`) + verifies SHA256 + deletes signed-URL manifest → waits for `uv`/`pip` → starts ComfyUI (or reuses running server) → runs all workflows sequentially → prints `FILE: <relpath>` lines once all finish (supports images, gifs, videos, audio). |
 | `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh` on Windows `.cmd`/`cmd.exe` (which truncates multiline args). |
 | `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
 | `scripts/resolve_civitai.py` | Local | Resolves Civitai `modelVersionId`s to `{dest, sha256, url}` entries in `manifest.json` using `--cookie-stdin`, `--cookie-json-stdin`, or `--api-key-env`. |
@@ -103,6 +103,10 @@ colab upload -s comfy scripts/run_comfy.py /content/run_comfy.py
 colab upload -s comfy scripts/watch_gen.sh /content/watch_gen.sh
 colab ssh -s comfy -- bash /content/watch_gen.sh
 ```
+
+- **Batching & warm-session reuse**:
+  - Pass multiple `--workflow` flags (e.g. `bash /content/watch_gen.sh --workflow /content/wf_1.json --workflow /content/wf_2.json ...`) to run several seeds or prompt variants in one warm session — skips cold downloads and model re-init (warm images run ~2x faster than the cold first image).
+  - For interactive prompt iteration, keep `comfy` running between turns and submit new workflows without `manifest.json` (`run_comfy.py` skips downloads and reuses the listening server). Always pair a kept-warm session with a 10-15 min auto-stop reminder/safety timer so an idle runtime is never left burning compute units.
 
 - Use `/api/system_stats` and `/api/history/<prompt_id>` (unprefixed `/system_stats` and `/history/...` emit deprecation warnings in ComfyUI 0.50+).
 - A naive `grep -q node_errors` false-triggers on `"node_errors": {}` in the queued response; `run_comfy.py` checks `bool(resp.get("node_errors"))`.
@@ -139,7 +143,8 @@ Standard SDXL txt2img API graph:
 **Krea 2 Turbo (`int8_convrot`) + 4 Civitai LoRAs:**
 - `UNETLoader` (`krea2_turbo_int8_convrot.safetensors`, 13.5 GB) + `CLIPLoader` (`qwen3vl_4b_int8_convrot.safetensors`, `type: "krea2"`, 4.9 GB) + `VAELoader` (`qwen_image_vae.safetensors`, 254 MB) + 4 chained `LoraLoaderModelOnly` + `ConditioningZeroOut`.
 - 928x1152, 14 steps, CFG 1, `euler`/`simple`.
-- T4 timing with parallel downloads + single runner + keepalive watcher: 4 LoRAs ~11-14 s, all 19.7 GB + pip ~1.6-3.8 min, inference ~2m 45s, total from zero **4.8-7.5 min** with zero SSH drops; PNG ~1.5 MB.
+- T4 timing (single image): 4 LoRAs ~9-14 s, `uv pip` ~36 s, 19.7 GB parallel downloads ~1.6-2 min, first image ~168 s, total from zero **4.8-5.5 min**; PNG ~1.5 MB.
+- T4 timing (4-seed batch in one warm session): image 1 = 168.5 s (cold), images 2-4 = **84.1-84.3 s each** (2x faster warm); all 4 from zero = **9m 23s** (2m 21s amortized per image).
 
 ## 6. Cleanup
 
