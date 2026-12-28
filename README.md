@@ -9,6 +9,7 @@ pt / LynPtl 的 agent skills 仓库。每个 skill 占一个目录：
 ## 已有 skills
 
 - [colab-comfyui](colab-comfyui/SKILL.md) — 用 Colab CLI 在 Google Colab GPU 会话里跑 ComfyUI，并通过 HTTP API 生图（安装、模型下载、API 格式 workflow、取回输出）。
+- [pt-article-writing](pt-article-writing/SKILL.md) — 帮 owner 写/改长文（访谈找角度、收集具体素材、按 owner 口吻起草、收紧）。
 
 ## 使用
 
