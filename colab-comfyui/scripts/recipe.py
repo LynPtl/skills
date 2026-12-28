@@ -161,21 +161,48 @@ def format_eta(seconds: float) -> str:
     return f"{m}m{sec:02d}s" if m else f"{sec}s"
 
 
-def parse_run_log_timings(log_path: str) -> dict:
-    txt = open(log_path, "r", encoding="utf-8", errors="ignore").read()
-    out = {}
-    m_boot = re.search(r"BOOTSTRAP_DONE\s+total=([0-9.]+)s", txt)
-    m_ready = re.search(r"COMFY_READY\s+total=([0-9.]+)s", txt)
-    if m_ready:
-        out["bootstrap_s"] = round(float(m_ready.group(1)), 1)
-    elif m_boot:
-        out["bootstrap_s"] = round(float(m_boot.group(1)), 1)
-    jobs = [float(x) for x in re.findall(r"JOB_DONE\s+\[\d+/\d+\]\s+dt=([0-9.]+)s", txt)]
-    if jobs:
-        out["first_image_s"] = round(jobs[0], 1)
-        if len(jobs) > 1:
-            out["warm_image_s"] = round(sum(jobs[1:]) / len(jobs[1:]), 1)
+def parse_run_log_timings(log_path: str, warm_only: bool = False) -> dict:
+    raw = open(log_path, "r", encoding="utf-8", errors="ignore").read()
+    # If watch_gen.sh dumped the full /content/gen.log after `=== DONE ===`,
+    # parse only the final canonical snapshot to avoid duplicates from retries/ticks.
+    txt = raw.rsplit("=== DONE ===", 1)[-1] if "=== DONE ===" in raw else raw
+
+    m_ready = re.search(r"^COMFY_READY\s+total=([0-9.]+)s", txt, re.M)
+    m_boot = re.search(r"^BOOTSTRAP_DONE\s+total=([0-9.]+)s", txt, re.M)
+    saw_cold_start = bool(re.search(r"^(?:CLONE_DONE|DEPS_DONE|BOOTSTRAP_DONE|STARTING_COMFY)\b", txt, re.M))
+
+    # Deduplicate JOB_DONE lines by 1-based job index (ignore `tick N | ...` lines)
+    by_idx: dict[int, float] = {}
+    for idx_s, dt_s in re.findall(r"^JOB_DONE\s+\[(\d+)/\d+\]\s+dt=([0-9.]+)s", txt, re.M):
+        by_idx[int(idx_s)] = float(dt_s)
+    jobs = [by_idx[k] for k in sorted(by_idx)]
+
+    out: dict = {}
+    is_warm_run = warm_only or (not saw_cold_start)
+    if not is_warm_run:
+        boot_val = float(m_ready.group(1)) if m_ready else (float(m_boot.group(1)) if m_boot else None)
+        if boot_val is not None and boot_val >= 5.0:
+            out["bootstrap_s"] = round(boot_val, 1)
+        if jobs:
+            out["first_image_s"] = round(jobs[0], 1)
+            if len(jobs) > 1:
+                out["warm_image_s"] = round(sum(jobs[1:]) / len(jobs[1:]), 1)
+    else:
+        # Warm-session reuse: preserve existing bootstrap_s & first_image_s, update warm_image_s only
+        if jobs:
+            out["warm_image_s"] = round(sum(jobs) / len(jobs), 1)
     return out
+
+
+def get_benchmarks(sources: dict) -> dict[str, dict]:
+    bmap = sources.get("benchmarks")
+    if isinstance(bmap, dict) and bmap:
+        return {k: v for k, v in bmap.items() if isinstance(v, dict)}
+    legacy = sources.get("benchmark")
+    if isinstance(legacy, dict) and legacy:
+        gpu = legacy.get("gpu") or "GPU"
+        return {gpu: legacy}
+    return {}
 
 
 def cmd_record_timing(args: argparse.Namespace) -> None:
@@ -184,26 +211,30 @@ def cmd_record_timing(args: argparse.Namespace) -> None:
     if not os.path.isfile(src_path):
         raise RuntimeError(f"Recipe '{args.name}' sources.json not found in {rdir}")
     sources = json.load(open(src_path, "r", encoding="utf-8"))
-    bench = dict(sources.get("benchmark") or {})
+
+    bmap = get_benchmarks(sources)
+    gpu_key = (args.gpu or next(iter(bmap), None) or "T4").upper()
+    bench = dict(bmap.get(gpu_key) or {})
 
     if args.from_log:
-        bench.update(parse_run_log_timings(args.from_log))
-    if args.gpu:
-        bench["gpu"] = args.gpu
-    if args.bootstrap is not None:
+        parsed = parse_run_log_timings(args.from_log, warm_only=args.warm_only)
+        bench.update(parsed)
+    if args.bootstrap is not None and args.bootstrap > 0:
         bench["bootstrap_s"] = round(args.bootstrap, 1)
-    if args.first_image is not None:
+    if args.first_image is not None and args.first_image > 0:
         bench["first_image_s"] = round(args.first_image, 1)
-    if args.warm_image is not None:
+    if args.warm_image is not None and args.warm_image > 0:
         bench["warm_image_s"] = round(args.warm_image, 1)
-    if args.cu_rate is not None:
+    if args.cu_rate is not None and args.cu_rate > 0:
         bench["cu_rate_per_hr"] = round(args.cu_rate, 2)
     bench["updated_at"] = datetime.date.today().isoformat()
 
-    sources["benchmark"] = bench
+    bmap[gpu_key] = bench
+    sources["benchmarks"] = bmap
+    sources.pop("benchmark", None)
     with open(src_path, "w", encoding="utf-8") as f:
         json.dump(sources, f, ensure_ascii=False, indent=2)
-    print(f"RECORDED timing for '{args.name}': {json.dumps(bench, ensure_ascii=False)}")
+    print(f"RECORDED timing for '{args.name}' [{gpu_key}]: {json.dumps(bench, ensure_ascii=False)}")
 
 
 def cmd_list(args: argparse.Namespace) -> None:
@@ -225,17 +256,21 @@ def cmd_list(args: argparse.Namespace) -> None:
             hf_n = len(s.get("hf") or [])
             civ_n = len(s.get("civitai") or [])
             note = s.get("note") or ""
-            b = s.get("benchmark") or {}
-            if b.get("warm_image_s"):
-                bench_s = f"{b.get('gpu', '?')}:{int(round(b['warm_image_s']))}s/warm"
-            elif b.get("first_image_s"):
-                bench_s = f"{b.get('gpu', '?')}:{int(round(b['first_image_s']))}s/img"
+            bmap = get_benchmarks(s)
+            parts = []
+            for gpu, b in bmap.items():
+                if b.get("warm_image_s"):
+                    parts.append(f"{gpu}:{int(round(b['warm_image_s']))}s/w")
+                elif b.get("first_image_s"):
+                    parts.append(f"{gpu}:{int(round(b['first_image_s']))}s")
+            if parts:
+                bench_s = ",".join(parts)
         works = list_work_files(args.outputs_dir, name)
         latest = "-"
         if works:
             ts = datetime.datetime.fromtimestamp(os.path.getmtime(works[0]))
             latest = ts.strftime("%Y-%m-%d %H:%M")
-        print(f"{name:<22} hf={hf_n} civ={civ_n} works={len(works):<3} {bench_s:<14} latest={latest:<16} {note}")
+        print(f"{name:<22} hf={hf_n} civ={civ_n} works={len(works):<3} {bench_s:<16} latest={latest:<16} {note}")
 
 
 def cmd_show(args: argparse.Namespace) -> None:
@@ -352,18 +387,17 @@ def cmd_build(args: argparse.Namespace) -> None:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
     print(f"BUILT {len(records)} workflow(s) + manifest.json in {args.out_dir}")
-    b = sources.get("benchmark") or {}
-    if b.get("first_image_s") or b.get("warm_image_s"):
-        n = len(records)
-        boot = float(b.get("bootstrap_s") or 0)
-        first = float(b.get("first_image_s") or b.get("warm_image_s") or 0)
-        warm = float(b.get("warm_image_s") or first)
-        cold_total = boot + first + max(0, n - 1) * warm
-        warm_total = n * warm
-        gpu = b.get("gpu") or "GPU"
-        rate = b.get("cu_rate_per_hr")
-        cu_part = f" (~{(cold_total / 3600.0) * rate:.2f} CU cold / ~{(warm_total / 3600.0) * rate:.2f} CU warm)" if rate else ""
-        print(f"ESTIMATE ({gpu}, n={n}): cold ~{format_eta(cold_total)} | warm ~{format_eta(warm_total)}{cu_part}")
+    for gpu, b in get_benchmarks(sources).items():
+        if b.get("first_image_s") or b.get("warm_image_s"):
+            n = len(records)
+            boot = float(b.get("bootstrap_s") or 0)
+            first = float(b.get("first_image_s") or b.get("warm_image_s") or 0)
+            warm = float(b.get("warm_image_s") or first)
+            cold_total = boot + first + max(0, n - 1) * warm
+            warm_total = n * warm
+            rate = b.get("cu_rate_per_hr")
+            cu_part = f" (~{(cold_total / 3600.0) * rate:.2f} CU cold / ~{(warm_total / 3600.0) * rate:.2f} CU warm)" if rate else ""
+            print(f"ESTIMATE ({gpu}, n={n}): cold ~{format_eta(cold_total)} | warm ~{format_eta(warm_total)}{cu_part}")
     for r in records:
         print(f"  {r['workflow']}  prefix={r['filename_prefix']}  seed={r['seed']}  params={json.dumps(r['params'], ensure_ascii=False)}")
 
@@ -422,10 +456,11 @@ def main() -> None:
     p_build.add_argument("--api-key-env")
     p_build.set_defaults(func=cmd_build)
 
-    p_rt = sub.add_parser("record-timing", help="Record observed timings (from log or flags) into recipe sources.json")
+    p_rt = sub.add_parser("record-timing", help="Record observed per-GPU timings (from log or flags) into sources.json")
     p_rt.add_argument("name", help="Recipe name")
-    p_rt.add_argument("--from-log", help="Parse BOOTSTRAP_DONE / COMFY_READY / JOB_DONE timings from a run log")
-    p_rt.add_argument("--gpu", help="GPU label (e.g. T4, L4)")
+    p_rt.add_argument("--from-log", help="Parse timings from a run log (auto-deduplicates after === DONE ===; warm runs only update warm_image_s)")
+    p_rt.add_argument("--gpu", help="GPU key (e.g. T4, L4; stored separately under benchmarks.<GPU>)")
+    p_rt.add_argument("--warm-only", action="store_true", help="Force updating only warm_image_s (preserve bootstrap_s & first_image_s)")
     p_rt.add_argument("--bootstrap", type=float, help="Cold bootstrap seconds (clone + deps + downloads + ComfyUI ready)")
     p_rt.add_argument("--first-image", type=float, help="First (cold) image generation seconds")
     p_rt.add_argument("--warm-image", type=float, help="Subsequent (warm) image generation seconds")

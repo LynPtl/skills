@@ -100,7 +100,9 @@ Minimal schemas (for manual or ad-hoc runs without `recipe.py`):
   "hf": [{"repo": "Comfy-Org/Krea-2", "filename": "vae/qwen_image_vae.safetensors"}],
   "civitai": [{"versionId": 123456, "subdir": "loras"}],
   "note": "Human-readable description",
-  "benchmark": {"gpu": "T4", "bootstrap_s": 142.0, "first_image_s": 168.5, "warm_image_s": 84.2, "cu_rate_per_hr": 1.32}
+  "benchmarks": {
+    "T4": {"bootstrap_s": 142.0, "first_image_s": 168.5, "warm_image_s": 84.2, "cu_rate_per_hr": 1.32}
+  }
 }
 ```
 
@@ -152,7 +154,7 @@ Keep personal recipe data and outputs in your own workspace (never inside the sk
   - Name the second part after **visual style or capability**, not a one-off subject/character.
   - Keep names pure ASCII kebab-case; put localized/human descriptions in `sources.json`'s `note` field.
 - **Reuse vs. new recipe**: prompt, seed, or aspect-ratio changes reuse the **same recipe**; swapping the base model or adding/removing core style LoRAs gets a **new recipe**.
-- **Per-recipe timing & cost benchmarks**: after running a recipe, call `recipe.py record-timing <recipe-name> --from-log ./run.log --gpu <GPU> --cu-rate <rate>` to store `bootstrap_s`, `first_image_s`, and `warm_image_s` in that recipe's local `sources.json`. Future `recipe.py list` and `recipe.py build` calls automatically print cold/warm ETA and estimated CU cost before spending compute units.
+- **Per-recipe timing & cost benchmarks**: after running a recipe, call `recipe.py record-timing <recipe-name> --from-log ./run.log --gpu <GPU> --cu-rate <rate>` to store per-GPU `bootstrap_s`, `first_image_s`, and `warm_image_s` under `benchmarks.<GPU>` in that recipe's local `sources.json` (deduplicated after `=== DONE ===`; warm-session runs preserve `bootstrap_s` and `first_image_s` and update `warm_image_s` only). Future `recipe.py list` and `recipe.py build` calls automatically print cold/warm ETA and estimated CU cost per GPU before spending compute units.
 
 ## 5. Observed reference benchmarks (T4, sample rate ~1.32 CU/hr)
 
