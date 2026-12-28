@@ -27,8 +27,8 @@ python scripts/colab_session.py stop -s comfy
 
 - **Session-name isolation**: always scope image generation to a dedicated session name (e.g. `-s comfy`). Never stop unrelated sessions (e.g. `-s bench`, `-s train`) unless the user explicitly asks to stop all sessions.
 - **Ask post-run shutdown policy upfront**: when confirming or starting a generation task (unless the user already specified keepalive or immediate stop), proactively ask once whether they want to **stop immediately** after outputs download or keep a **5-minute warm window** (`colab_session.py ttl -s comfy --minutes 5`) for follow-up tweaks. Do not block starting an already-clear generation waiting on this choice — start the run and apply their answer when it finishes (defaulting to immediate stop if they don't opt in).
-- **Mandatory TTL, cost, and watchdog caveat**: T4 is 15 GB VRAM (~12.7 GB RAM, typically ~1.3–2.0 CU/hr; e.g. 5 min ≈ 0.11 CU at an observed 1.32 CU/hr rate); L4 is 24 GB VRAM (typically ~4–5 CU/hr, faster but pricier — check `colab usage` for live rates). Sessions are **not preemptible** and burn CU whenever active (even idle). Never leave a runtime running without a finite `colab_session.py ttl`, and stop immediately before waiting on user input (login/payment). **Watchdog caveat**: `colab_session.py ttl` runs as a detached local process because only the client holds Colab OAuth; if the host sleeps, reboots, or runs inside an ephemeral sandbox that reaps background children, the watchdog will not fire — stop explicitly before sleep/shutdown.
-- **Keep instance state & outputs tangible**: whenever a Colab session is active or was just started/stopped, end the reply with the single-line status strip printed by `colab_session.py` (`🟢`/`⚪`, session name, GPU, live `CU/hr`, remaining balance, and auto-stop time), report actual CU spent when stopping, and include a clickable `file:///` link to the local output directory (use forward slashes, e.g. `file:///F:/path/to/dir` on Windows) when delivering finished files.
+- **Mandatory TTL, cost, and watchdog caveat**: T4 is 15 GB VRAM (~12.7 GB RAM, typically ~1.3–2.0 CU/hr; e.g. 5 min ≈ 0.11 CU at an observed 1.32 CU/hr rate); L4 is 24 GB VRAM (typically ~4–5 CU/hr, faster but pricier — check `colab_session.py status` for live rates). Sessions are **not preemptible** and burn CU whenever active (even idle). Never leave a runtime running without a finite `colab_session.py ttl`, and stop immediately before waiting on user input (login/payment). **Watchdog caveat**: `colab_session.py ttl` runs as a detached local process because only the client holds Colab OAuth; if the host sleeps, reboots, or runs inside an ephemeral sandbox that reaps background children, the watchdog will not fire — stop explicitly before sleep/shutdown.
+- **Keep instance state & outputs tangible**: whenever a Colab session is active or was just started/stopped, end the reply with the single-line status strip printed by `colab_session.py` (`🟢`/`⚪`, session name, GPU, live `CU/hr`, remaining balance, and auto-stop time), report actual CU spent when stopping, and include a clickable `file:///` link to the local output directory (use forward slashes, e.g. `file:///F:/path/to/dir` on Windows; URL-encode spaces or non-ASCII characters if present) when delivering finished files.
 
 ## 1. Shell access pitfalls
 
@@ -68,7 +68,7 @@ All scripts under `scripts/` are workflow- and host-agnostic (stdlib-only locall
 
 | Script | Where it runs | Purpose |
 |---|---|---|
-| `scripts/colab_session.py` | Local | Host-independent `start` (L4→T4 fallback), `status` strip, `upload-manifest` (upload + delete local file), `attach` (auto `--force` re-attach + `--log-out`), `ttl` (detached local watchdog), and `stop` (with duration + CU bill). |
+| `scripts/colab_session.py` | Local | Host-independent `start` (L4→T4 fallback), `status` strip, `upload-manifest` (upload + delete local file on exit 0), `attach` (auto `--force` re-attach + `--log-out` appending across retries), `ttl` (detached local watchdog), and `stop` (with duration + CU bill). |
 | `scripts/run_comfy.py` | Colab | Single-SSH runner: clones ComfyUI + runs `uv pip` in parallel with HF (`HF_XET_HIGH_PERFORMANCE=1`) & signed-URL downloads (+ SHA256 verify & `try/finally` manifest delete) → starts/reuses ComfyUI → optional `--webui` cloudflared tunnel → runs all `--workflow` JSONs sequentially → prints `FILE: <relpath>`. |
 | `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh`. |
 | `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
@@ -79,8 +79,9 @@ All scripts under `scripts/` are workflow- and host-agnostic (stdlib-only locall
 
 Minimal schemas (for manual or ad-hoc runs without `recipe.py`):
 
+`manifest.json` (temporary, auto-deleted locally by `upload-manifest` and on Colab by `run_comfy.py`):
+
 ```json
-// manifest.json (temporary, deleted after upload / read)
 {
   "hf": [
     {"repo": "Comfy-Org/Krea-2", "filename": "diffusion_models/krea2_turbo_int8_convrot.safetensors"},
@@ -92,8 +93,9 @@ Minimal schemas (for manual or ad-hoc runs without `recipe.py`):
 }
 ```
 
+`sources.json` (persisted inside `<recipes-dir>/<recipe-name>/`, never contains signed URLs or cookies):
+
 ```json
-// sources.json (persisted inside <recipes-dir>/<recipe-name>/, never contains signed URLs)
 {
   "hf": [{"repo": "Comfy-Org/Krea-2", "filename": "vae/qwen_image_vae.safetensors"}],
   "civitai": [{"versionId": 123456, "subdir": "loras"}],
@@ -110,20 +112,20 @@ python scripts/colab_session.py start -s comfy --gpu T4 --try-l4 20
 python scripts/recipe.py --recipes-dir <recipes-dir> build <recipe-name> -o ./run --count 2 --resolve-civitai --api-key-env CIVITAI_API_KEY
 # (Or pipe browser cookies directly into `--cookie-json-stdin` without writing a file)
 
-# 2. Upload runner, watcher, manifest (auto-deletes local copy), and workflows
+# 2. Upload runner, watcher, manifest (auto-deletes local copy on exit 0), and workflows
 colab upload -s comfy scripts/run_comfy.py /content/run_comfy.py
 colab upload -s comfy scripts/watch_gen.sh /content/watch_gen.sh
 python scripts/colab_session.py upload-manifest -s comfy ./run/manifest.json
 colab upload -s comfy ./run/wf_01.json /content/wf_01.json
 colab upload -s comfy ./run/wf_02.json /content/wf_02.json
 
-# 3. Single SSH call (tees log to ./run.log; repeat --workflow for batches; add --webui only if requested)
+# 3. Single SSH call (--log-out appends across retries; watch_gen.sh dumps full /content/gen.log on DONE)
 python scripts/colab_session.py attach -s comfy --log-out ./run.log -- bash /content/watch_gen.sh --manifest /content/manifest.json --workflow /content/wf_01.json --workflow /content/wf_02.json
 
-# 4. Download outputs, archive under recipe, record observed timings, then stop or arm a short TTL
-colab download -s comfy /content/ComfyUI/output/<file> ./out/<file>
-python scripts/recipe.py --recipes-dir <recipes-dir> --outputs-dir <outputs-dir> archive <recipe-name> ./out/<file>
-python scripts/recipe.py --recipes-dir <recipes-dir> record-timing <recipe-name> --from-log ./run.log --gpu T4 --cu-rate 1.32
+# 4. Download & archive every `FILE:` printed in ./run.log, record observed timings (use actual GPU & live rate from start/status), then stop or arm TTL
+colab download -s comfy /content/ComfyUI/output/<file> ./out/<file>   # repeat for each FILE: line
+python scripts/recipe.py --recipes-dir <recipes-dir> --outputs-dir <outputs-dir> archive <recipe-name> ./out/<file1> ./out/<file2>
+python scripts/recipe.py --recipes-dir <recipes-dir> record-timing <recipe-name> --from-log ./run.log --gpu <actual-gpu> --cu-rate <live-cu-rate>
 python scripts/colab_session.py stop -s comfy   # or `ttl -s comfy --minutes 5` if user opted into warm keepalive
 ```
 
