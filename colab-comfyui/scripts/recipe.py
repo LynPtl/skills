@@ -155,6 +155,57 @@ def cmd_save(args: argparse.Namespace) -> None:
     print(f"SAVED recipe '{args.name}' -> {rdir} (hf={len(sources['hf'])}, civitai={len(sources['civitai'])})")
 
 
+def format_eta(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    m, sec = divmod(s, 60)
+    return f"{m}m{sec:02d}s" if m else f"{sec}s"
+
+
+def parse_run_log_timings(log_path: str) -> dict:
+    txt = open(log_path, "r", encoding="utf-8", errors="ignore").read()
+    out = {}
+    m_boot = re.search(r"BOOTSTRAP_DONE\s+total=([0-9.]+)s", txt)
+    m_ready = re.search(r"COMFY_READY\s+total=([0-9.]+)s", txt)
+    if m_ready:
+        out["bootstrap_s"] = round(float(m_ready.group(1)), 1)
+    elif m_boot:
+        out["bootstrap_s"] = round(float(m_boot.group(1)), 1)
+    jobs = [float(x) for x in re.findall(r"JOB_DONE\s+\[\d+/\d+\]\s+dt=([0-9.]+)s", txt)]
+    if jobs:
+        out["first_image_s"] = round(jobs[0], 1)
+        if len(jobs) > 1:
+            out["warm_image_s"] = round(sum(jobs[1:]) / len(jobs[1:]), 1)
+    return out
+
+
+def cmd_record_timing(args: argparse.Namespace) -> None:
+    rdir = os.path.join(args.recipes_dir, args.name)
+    src_path = os.path.join(rdir, "sources.json")
+    if not os.path.isfile(src_path):
+        raise RuntimeError(f"Recipe '{args.name}' sources.json not found in {rdir}")
+    sources = json.load(open(src_path, "r", encoding="utf-8"))
+    bench = dict(sources.get("benchmark") or {})
+
+    if args.from_log:
+        bench.update(parse_run_log_timings(args.from_log))
+    if args.gpu:
+        bench["gpu"] = args.gpu
+    if args.bootstrap is not None:
+        bench["bootstrap_s"] = round(args.bootstrap, 1)
+    if args.first_image is not None:
+        bench["first_image_s"] = round(args.first_image, 1)
+    if args.warm_image is not None:
+        bench["warm_image_s"] = round(args.warm_image, 1)
+    if args.cu_rate is not None:
+        bench["cu_rate_per_hr"] = round(args.cu_rate, 2)
+    bench["updated_at"] = datetime.date.today().isoformat()
+
+    sources["benchmark"] = bench
+    with open(src_path, "w", encoding="utf-8") as f:
+        json.dump(sources, f, ensure_ascii=False, indent=2)
+    print(f"RECORDED timing for '{args.name}': {json.dumps(bench, ensure_ascii=False)}")
+
+
 def cmd_list(args: argparse.Namespace) -> None:
     if not os.path.isdir(args.recipes_dir):
         print(f"No recipes directory at {args.recipes_dir}")
@@ -168,18 +219,23 @@ def cmd_list(args: argparse.Namespace) -> None:
         return
     for name in names:
         src_path = os.path.join(args.recipes_dir, name, "sources.json")
-        hf_n, civ_n, note = 0, 0, ""
+        hf_n, civ_n, note, bench_s = 0, 0, "", "-"
         if os.path.exists(src_path):
             s = json.load(open(src_path, "r", encoding="utf-8"))
             hf_n = len(s.get("hf") or [])
             civ_n = len(s.get("civitai") or [])
             note = s.get("note") or ""
+            b = s.get("benchmark") or {}
+            if b.get("warm_image_s"):
+                bench_s = f"{b.get('gpu', '?')}:{int(round(b['warm_image_s']))}s/warm"
+            elif b.get("first_image_s"):
+                bench_s = f"{b.get('gpu', '?')}:{int(round(b['first_image_s']))}s/img"
         works = list_work_files(args.outputs_dir, name)
         latest = "-"
         if works:
             ts = datetime.datetime.fromtimestamp(os.path.getmtime(works[0]))
             latest = ts.strftime("%Y-%m-%d %H:%M")
-        print(f"{name:<24} hf={hf_n} civitai={civ_n} works={len(works):<3} latest={latest:<16}  {note}")
+        print(f"{name:<22} hf={hf_n} civ={civ_n} works={len(works):<3} {bench_s:<14} latest={latest:<16} {note}")
 
 
 def cmd_show(args: argparse.Namespace) -> None:
@@ -296,6 +352,18 @@ def cmd_build(args: argparse.Namespace) -> None:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
     print(f"BUILT {len(records)} workflow(s) + manifest.json in {args.out_dir}")
+    b = sources.get("benchmark") or {}
+    if b.get("first_image_s") or b.get("warm_image_s"):
+        n = len(records)
+        boot = float(b.get("bootstrap_s") or 0)
+        first = float(b.get("first_image_s") or b.get("warm_image_s") or 0)
+        warm = float(b.get("warm_image_s") or first)
+        cold_total = boot + first + max(0, n - 1) * warm
+        warm_total = n * warm
+        gpu = b.get("gpu") or "GPU"
+        rate = b.get("cu_rate_per_hr")
+        cu_part = f" (~{(cold_total / 3600.0) * rate:.2f} CU cold / ~{(warm_total / 3600.0) * rate:.2f} CU warm)" if rate else ""
+        print(f"ESTIMATE ({gpu}, n={n}): cold ~{format_eta(cold_total)} | warm ~{format_eta(warm_total)}{cu_part}")
     for r in records:
         print(f"  {r['workflow']}  prefix={r['filename_prefix']}  seed={r['seed']}  params={json.dumps(r['params'], ensure_ascii=False)}")
 
@@ -353,6 +421,16 @@ def main() -> None:
     p_build.add_argument("--cookie-json-stdin", action="store_true")
     p_build.add_argument("--api-key-env")
     p_build.set_defaults(func=cmd_build)
+
+    p_rt = sub.add_parser("record-timing", help="Record observed timings (from log or flags) into recipe sources.json")
+    p_rt.add_argument("name", help="Recipe name")
+    p_rt.add_argument("--from-log", help="Parse BOOTSTRAP_DONE / COMFY_READY / JOB_DONE timings from a run log")
+    p_rt.add_argument("--gpu", help="GPU label (e.g. T4, L4)")
+    p_rt.add_argument("--bootstrap", type=float, help="Cold bootstrap seconds (clone + deps + downloads + ComfyUI ready)")
+    p_rt.add_argument("--first-image", type=float, help="First (cold) image generation seconds")
+    p_rt.add_argument("--warm-image", type=float, help="Subsequent (warm) image generation seconds")
+    p_rt.add_argument("--cu-rate", type=float, help="Observed Colab CU/hr rate")
+    p_rt.set_defaults(func=cmd_record_timing)
 
     args = ap.parse_args()
     args.func(args)

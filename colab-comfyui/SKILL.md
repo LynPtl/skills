@@ -70,7 +70,7 @@ All scripts under `scripts/` are workflow- and host-agnostic (stdlib-only locall
 | `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh`. |
 | `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
 | `scripts/sweep.py` | Local | Expands any ComfyUI PNG or workflow JSON into a Cartesian parameter/seed grid (`wf_01..wf_NN.json` + `grid.json`) via repeatable `--sweep NODE.KEY=V1,V2,...` and `--seeds N` or `--seed-list S1,S2`. |
-| `scripts/recipe.py` | Local | Saves, lists, inspects, builds, and archives reusable recipes and their outputs (`--recipes-dir` / `COMFY_RECIPES_DIR` paired with `--outputs-dir` / `COMFY_OUTPUTS_DIR`); enforces kebab-case naming, never stores signed URLs or cookies. |
+| `scripts/recipe.py` | Local | Saves, lists, inspects, builds, archives, and records timings (`record-timing`) for reusable recipes and their outputs (`--recipes-dir` / `COMFY_RECIPES_DIR` paired with `--outputs-dir` / `COMFY_OUTPUTS_DIR`); enforces kebab-case naming, estimates cold/warm ETA & CU cost on `build`, and never stores signed URLs or cookies. |
 | `scripts/resolve_civitai.py` | Local | Resolves Civitai `modelVersionId`s to `{dest, sha256, url}` entries in `manifest.json` via stdin cookies or API key env. |
 | `scripts/civitai_inspect.py` | Local | Best-effort Civitai image inspector (tRPC with REST fallback): prints prompt, params, linked resources, SHA256, and early-access/Buzz gating flags; optionally exports `sources.json` and `prompt.txt`. |
 
@@ -90,9 +90,10 @@ colab upload -s comfy ./run/wf_01.json /content/wf_01.json   # repeat for wf_02.
 # 3. Single SSH call (add --webui only when user wants live browser progress/masking)
 python scripts/colab_session.py attach -s comfy -- bash /content/watch_gen.sh --manifest /content/manifest.json --workflow /content/wf_01.json
 
-# 4. Download outputs, archive under recipe, then stop or arm a short TTL
+# 4. Download outputs, archive under recipe, record observed timings, then stop or arm a short TTL
 colab download -s comfy /content/ComfyUI/output/<file> ./out/<file>
 python scripts/recipe.py --recipes-dir <recipes-dir> --outputs-dir <outputs-dir> archive <recipe-name> ./out/<file>
+python scripts/recipe.py --recipes-dir <recipes-dir> record-timing <recipe-name> --from-log ./run.log --gpu T4 --cu-rate 1.32
 python scripts/colab_session.py ttl -s comfy --minutes 5   # or `stop -s comfy`
 ```
 
@@ -116,6 +117,7 @@ Keep personal recipe data and outputs in your own workspace (never inside the sk
   - Name the second part after **visual style or capability**, not a one-off subject/character.
   - Keep names pure ASCII kebab-case; put localized/human descriptions in `sources.json`'s `note` field.
 - **Reuse vs. new recipe**: prompt, seed, or aspect-ratio changes reuse the **same recipe**; swapping the base model or adding/removing core style LoRAs gets a **new recipe**.
+- **Per-recipe timing & cost benchmarks**: after running a recipe, call `recipe.py record-timing <recipe-name> --from-log <run.log> --gpu <GPU> --cu-rate <rate>` to record `bootstrap_s`, `first_image_s`, and `warm_image_s` inside that recipe's local `sources.json`. Future `recipe.py list` and `recipe.py build` calls automatically print cold/warm ETA and estimated CU cost for the requested batch size so users know what to expect before spending compute units.
 
 ## 5. Tested benchmarks (T4, ~1.32 CU/hr)
 
