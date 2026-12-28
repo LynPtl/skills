@@ -41,8 +41,36 @@ def resolve_colab_cmd(explicit: str | None) -> list[str]:
     return [cand]
 
 
+def kill_tree(pid: int) -> None:
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+        else:
+            os.killpg(pid, 9)
+    except Exception:
+        try:
+            os.kill(pid, 9)
+        except Exception:
+            pass
+
+
 def run_colab(base_cmd: list[str], args: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(base_cmd + args, capture_output=True, text=True, timeout=timeout)
+    if timeout is None:
+        return subprocess.run(base_cmd + args, capture_output=True, text=True)
+    kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(base_cmd + args, **kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(base_cmd + args, proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc.pid)
+        try:
+            proc.communicate(timeout=3)
+        except Exception:
+            pass
+        raise
 
 
 def parse_usage(text: str) -> dict:
