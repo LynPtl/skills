@@ -141,9 +141,23 @@ def _ssh_null_device() -> str:
     return os.devnull
 
 
+def _ssh_is_msys() -> bool:
+    # Git for Windows (MSYS2) ssh lives next to msys-2.0.dll; cygwin1.dll marks Cygwin ssh.
+    ssh_path = shutil.which("ssh")
+    if not ssh_path:
+        return False
+    bin_dir = os.path.dirname(ssh_path)
+    return any(os.path.exists(os.path.join(bin_dir, d)) for d in ("msys-2.0.dll", "cygwin1.dll"))
+
+
 def _proxy_command_string(session: str) -> str:
     argv = resolve_colab_cmd() + ["ssh", "--proxy-mode", "-s", session]
     if os.name == "nt":
+        if _ssh_is_msys() and len(argv) >= 3 and argv[0].lower() in ("cmd", "cmd.exe") and argv[1].lower() == "/c":
+            # MSYS/Cygwin ssh spawns ProxyCommand through its own shell, where
+            # `cmd.exe /c <path>.cmd` gets mangled (`'olab.CMD' is not recognized`);
+            # invoking the .cmd path directly with forward slashes works.
+            argv = argv[2:]
         # Git for Windows' ssh runs ProxyCommand through bash, which eats
         # unquoted backslashes; forward slashes work for cmd.exe too.
         parts = []
