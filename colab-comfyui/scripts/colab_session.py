@@ -5,6 +5,9 @@ Works in any shell or agent runtime (Windows/macOS/Linux; zero dependency on
 any external scheduler or agent host):
   - `start`: launches a named session (optional L4 timeout fallback to T4),
     records baseline CU balance and start time, and prints a live status strip.
+  - `upload-manifest`: uploads `manifest.json` (transparently forwarding
+    `HF_TOKEN` via a transient `0600` copy when set, never on CLI) and deletes
+    the local manifest on exit 0.
   - `attach`: runs a single-line `colab ssh` command with automatic idempotent
     `--force` re-attach on transient proxy disconnects (Broken pipe).
   - `ttl`: spawns a detached local background watchdog that stops ONLY the
@@ -23,6 +26,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -327,15 +331,74 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
         f.write(f"{now_str} | auto-stopped [{args.session}] | duration={dur_s} | spent={spent_s} | balance={bal_s}\n")
 
 
+def resolve_hf_token(env_name: str | None = None, disable: bool = False) -> tuple[str | None, str | None]:
+    if disable:
+        return None, None
+    if env_name:
+        val = os.environ.get(env_name, "").strip()
+        if not val:
+            raise RuntimeError(f"Environment variable {env_name} is unset or empty")
+        return val, env_name
+    for cand in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        val = os.environ.get(cand, "").strip()
+        if val:
+            return val, cand
+    return None, None
+
+
+def redact_secret(text: str, secret: str | None) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
 def cmd_upload_manifest(args: argparse.Namespace) -> None:
     base = resolve_colab_cmd(args.colab)
     if not os.path.isfile(args.local_path):
         raise FileNotFoundError(args.local_path)
-    res = run_colab(base, ["upload", "-s", args.session, args.local_path, args.remote_path])
+
+    hf_token, hf_token_src = resolve_hf_token(
+        env_name=getattr(args, "hf_token_env", None),
+        disable=getattr(args, "no_hf_token", False),
+    )
+
+    tmp_dir: str | None = None
+    tmp_path: str | None = None
+    upload_path = args.local_path
+    try:
+        if hf_token:
+            with open(args.local_path, "r", encoding="utf-8") as f:
+                manifest_data = json.load(f)
+            if not isinstance(manifest_data, dict):
+                raise ValueError(f"Manifest must be a JSON object: {args.local_path}")
+            payload = dict(manifest_data)
+            payload["hf_token"] = hf_token
+            tmp_dir = tempfile.mkdtemp(prefix="colab_manifest_")
+            if os.name != "nt":
+                os.chmod(tmp_dir, 0o700)
+            tmp_path = os.path.join(tmp_dir, os.path.basename(args.local_path) or "manifest.json")
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                json.dump(payload, tf, ensure_ascii=False, indent=2)
+            upload_path = tmp_path
+            print(f"HF_TOKEN hf_token=set ({hf_token_src})")
+        else:
+            print("HF_TOKEN hf_token=unset")
+
+        res = run_colab(base, ["upload", "-s", args.session, upload_path, args.remote_path])
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     if res.stdout:
-        sys.stdout.write(res.stdout)
+        sys.stdout.write(redact_secret(res.stdout, hf_token))
     if res.stderr:
-        sys.stderr.write(res.stderr)
+        sys.stderr.write(redact_secret(res.stderr, hf_token))
     if res.returncode != 0:
         raise SystemExit(res.returncode)
     if not args.keep:
@@ -429,11 +492,21 @@ def main() -> None:
     p_ttl.add_argument("--minutes", type=float, default=5.0)
     p_ttl.set_defaults(func=cmd_ttl)
 
-    p_up = sub.add_parser("upload-manifest", help="Upload manifest.json to Colab and immediately delete the local copy")
+    p_up = sub.add_parser("upload-manifest", help="Upload manifest.json to Colab (forwarding HF_TOKEN if set) and delete the local copy")
     p_up.add_argument("-s", "--session", default="comfy")
     p_up.add_argument("local_path", help="Local manifest.json path")
     p_up.add_argument("--remote-path", default="/content/manifest.json")
     p_up.add_argument("--keep", action="store_true", help="Keep local manifest file after upload")
+    p_up.add_argument(
+        "--hf-token-env",
+        default=None,
+        help="Local env var holding an HF token to forward transiently (default: HF_TOKEN, fallback HUGGING_FACE_HUB_TOKEN)",
+    )
+    p_up.add_argument(
+        "--no-hf-token",
+        action="store_true",
+        help="Do not forward any local Hugging Face token (force anonymous HF downloads)",
+    )
     p_up.set_defaults(func=cmd_upload_manifest)
 
     p_att = sub.add_parser("attach", help="Run a single-line colab ssh command with automatic --force re-attach")

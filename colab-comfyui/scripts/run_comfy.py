@@ -4,9 +4,10 @@
 Handles the entire Colab-side lifecycle in one process:
   1. Clones ComfyUI if absent and creates standard model subdirectories.
   2. Runs `uv pip install --system -r requirements.txt` (falling back to pip)
-     IN PARALLEL with downloading HF models (`HF_XET_HIGH_PERFORMANCE=1`) and
-     signed-URL assets (`curl -fsSL` + SHA256 verify; manifest deleted right
-     after reading if it contained signed URLs).
+     IN PARALLEL with downloading HF models (`HF_XET_HIGH_PERFORMANCE=1`,
+     optionally authenticated via a transiently forwarded `HF_TOKEN` or
+     existing env var) and signed-URL assets (`curl -fsSL` + SHA256 verify;
+     transient manifest/token files deleted immediately in `try/finally`).
   3. Starts ComfyUI on 127.0.0.1:<port> (or reuses an already-listening server).
   4. Optionally launches a detached `cloudflared` quick tunnel (`--webui`) and
      prints `WEBUI_URL: https://...trycloudflare.com` without occupying SSH.
@@ -75,7 +76,66 @@ def install_deps(comfy_dir: str, pip_log: str, t0: float) -> None:
     print(f"DEPS_DONE dt={time.time() - ts:.1f}s total={time.time() - t0:.1f}s", flush=True)
 
 
-def download_hf(item: dict, models_dir: str, t0: float) -> None:
+def redact_secret(text: str, secret: str | None) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def load_transient_hf_token(token_file: str | None) -> str | None:
+    if not token_file or not os.path.exists(token_file):
+        return None
+    try:
+        with open(token_file, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+        return val or None
+    finally:
+        try:
+            os.remove(token_file)
+        except OSError:
+            pass
+
+
+def load_manifest_and_token(
+    manifest_path: str | None,
+    keep_manifest: bool = False,
+    hf_token_file: str | None = None,
+) -> tuple[dict, str | None, str | None]:
+    """Load manifest + optional transient HF token file and scrub secret-bearing files in try/finally."""
+    manifest: dict = {}
+    manifest_token: str | None = None
+    if manifest_path and os.path.exists(manifest_path):
+        keep_safe = False
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                raw_tok = loaded.pop("hf_token", None)
+                if isinstance(raw_tok, str) and raw_tok.strip():
+                    manifest_token = raw_tok.strip()
+                manifest = loaded
+                keep_safe = keep_manifest and (manifest_token is None)
+        finally:
+            if not keep_safe:
+                try:
+                    os.remove(manifest_path)
+                except OSError:
+                    pass
+
+    file_token = load_transient_hf_token(hf_token_file)
+
+    if file_token:
+        return manifest, file_token, "token-file"
+    if manifest_token:
+        return manifest, manifest_token, "manifest"
+    for env_name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return manifest, val, f"env:{env_name}"
+    return manifest, None, None
+
+
+def download_hf(item: dict, models_dir: str, t0: float, hf_token: str | None = None) -> None:
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     from huggingface_hub import hf_hub_download
 
@@ -93,7 +153,21 @@ def download_hf(item: dict, models_dir: str, t0: float) -> None:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     ts = time.time()
     print(f"HF_START {repo}:{filename}", flush=True)
-    hf_hub_download(repo_id=repo, filename=filename, local_dir=local_dir)
+    token = (
+        hf_token
+        or os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or ""
+    ).strip() or None
+    dl_kwargs: dict = {"repo_id": repo, "filename": filename, "local_dir": local_dir}
+    if token:
+        dl_kwargs["token"] = token
+    try:
+        hf_hub_download(**dl_kwargs)
+    except Exception as e:
+        if token and token in str(e):
+            raise RuntimeError(redact_secret(f"HF download failed for {repo}:{filename}: {e}", token)) from None
+        raise
     sz = os.path.getsize(dst)
     expected = (item.get("sha256") or "").strip().lower()
     if expected:
@@ -279,41 +353,61 @@ def main() -> None:
     ap.add_argument("--webui", action="store_true", help="Expose ComfyUI WebUI via a detached cloudflared quick tunnel")
     ap.add_argument("--tunnel-log", default="/content/tunnel.log")
     ap.add_argument("--skip-deps", action="store_true", help="Skip uv/pip install (e.g. warm session)")
-    ap.add_argument("--keep-manifest", action="store_true", help="Do not delete manifest after reading URLs")
+    ap.add_argument(
+        "--hf-token-file",
+        default=None,
+        help="Optional transient file holding a Hugging Face token (deleted immediately after reading)",
+    )
+    ap.add_argument(
+        "--keep-manifest",
+        action="store_true",
+        help="Do not delete manifest after reading (ignored if manifest carried an HF token)",
+    )
     args = ap.parse_args()
 
     workflows = args.workflow or ["/content/workflow.json"]
     t0 = time.time()
 
+    manifest, hf_token, hf_token_src = load_manifest_and_token(
+        args.manifest, keep_manifest=args.keep_manifest, hf_token_file=args.hf_token_file
+    )
+
     ensure_comfy_cloned(args.comfy_dir, t0)
     models_dir = os.path.join(args.comfy_dir, "models")
-
-    manifest = {}
-    if args.manifest and os.path.exists(args.manifest):
-        try:
-            with open(args.manifest, "r", encoding="utf-8") as f:
-                manifest = json.load(f)
-        finally:
-            if not args.keep_manifest:
-                try:
-                    os.remove(args.manifest)
-                except OSError:
-                    pass
 
     hf_items = manifest.get("hf") or []
     url_items = manifest.get("urls") or []
 
-    # Run uv pip install IN PARALLEL with all HF and signed-URL downloads
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, args.workers + 1)) as ex:
-        futs = []
-        if not args.skip_deps:
-            futs.append(ex.submit(install_deps, args.comfy_dir, args.pip_log, t0))
-        for x in url_items:
-            futs.append(ex.submit(download_url, x, models_dir, t0))
-        for x in hf_items:
-            futs.append(ex.submit(download_hf, x, models_dir, t0))
-        for fut in concurrent.futures.as_completed(futs):
-            fut.result()
+    if hf_items or hf_token:
+        if hf_token:
+            print(f"HF_AUTH hf_token=set ({hf_token_src})", flush=True)
+        else:
+            print("HF_AUTH hf_token=unset", flush=True)
+
+    injected_env = False
+    prev_hf_token = os.environ.get("HF_TOKEN")
+    if hf_token and hf_token_src in ("manifest", "token-file"):
+        os.environ["HF_TOKEN"] = hf_token
+        injected_env = True
+
+    try:
+        # Run uv pip install IN PARALLEL with all HF and signed-URL downloads
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, args.workers + 1)) as ex:
+            futs = []
+            if not args.skip_deps:
+                futs.append(ex.submit(install_deps, args.comfy_dir, args.pip_log, t0))
+            for x in url_items:
+                futs.append(ex.submit(download_url, x, models_dir, t0))
+            for x in hf_items:
+                futs.append(ex.submit(download_hf, x, models_dir, t0, hf_token))
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+    finally:
+        if injected_env:
+            if prev_hf_token is None:
+                os.environ.pop("HF_TOKEN", None)
+            else:
+                os.environ["HF_TOKEN"] = prev_hf_token
 
     if hf_items or url_items or not args.skip_deps:
         print(f"BOOTSTRAP_DONE total={time.time() - t0:.1f}s", flush=True)

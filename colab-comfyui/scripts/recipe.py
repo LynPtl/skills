@@ -130,6 +130,7 @@ def cmd_save(args: argparse.Namespace) -> None:
     sources.setdefault("hf", [])
     sources.setdefault("civitai", [])
     sources.pop("urls", None)
+    sources.pop("hf_token", None)
 
     for s in args.hf:
         sources["hf"].append(parse_hf_spec(s))

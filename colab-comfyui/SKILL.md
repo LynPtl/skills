@@ -26,7 +26,15 @@ Run these once on each new host or account before the first generation:
    Use `--api-key-env CIVITAI_API_KEY` with `resolve_civitai.py`, `civitai_inspect.py`, or `recipe.py build --resolve-civitai`. If no key is available or an endpoint needs a web session (Early Access / Supporter-only), fall back to cookies from a logged-in browser:
    `orca browser cookie get --json --url https://civitai.red | python scripts/resolve_civitai.py --cookie-json-stdin -v <versionId>[:subdir] --manifest manifest.json`
    Pipe cookies via stdin; never write them to disk or commit them.
-5. **Smoke check** — `python scripts/colab_session.py status -s comfy` should print the status strip with no active session; every script's `--help` should run.
+5. **Hugging Face token (`HF_TOKEN`, optional but recommended)** — avoids HF anonymous rate limits (`429`) on multi-10 GB model pulls, improves download reliability/speed, and unlocks gated HF repos (e.g. Flux or gated creator mirrors that otherwise return `401 GatedRepoError`). Anonymous downloads still work when unset. Create a Read (or fine-grained read) token at https://huggingface.co/settings/tokens/ and export it locally:
+   ```bash
+   export HF_TOKEN=...                 # bash/zsh
+   $env:HF_TOKEN = "..."               # PowerShell
+   ```
+   On Windows, persist it for future processes with:
+   `[Environment]::SetEnvironmentVariable('HF_TOKEN', '<token>', 'User')`
+   When set, `colab_session.py upload-manifest` automatically forwards `HF_TOKEN` (fallback `HUGGING_FACE_HUB_TOKEN`; override with `--hf-token-env NAME` or disable with `--no-hf-token`) via a transient `0600` upload copy and deletes both local and Colab copies in `try/finally`. Never commit `HF_TOKEN`, store it in `sources.json`/recipes, or pass it in SSH/CLI arguments.
+6. **Smoke check** — `python scripts/colab_session.py status -s comfy` should print the status strip with no active session; every script's `--help` should run.
 
 ## 0. Session lifecycle, isolation, and cost visibility
 
@@ -67,7 +75,7 @@ ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub
 
 ## 2. Single-SSH bootstrap, model layout, and scope boundaries
 
-`scripts/run_comfy.py` handles the entire Colab bootstrap in **one SSH call**: it clones ComfyUI (if missing), runs `uv pip install --system -r requirements.txt` (~35–52 s on Colab's preinstalled `uv`, falling back to `pip`) **in parallel** with downloading all Hugging Face models (`HF_XET_HIGH_PERFORMANCE=1`) and signed-URL assets, then starts (or reuses) ComfyUI on `127.0.0.1:8188`.
+`scripts/run_comfy.py` handles the entire Colab bootstrap in **one SSH call**: it clones ComfyUI (if missing), runs `uv pip install --system -r requirements.txt` (~35–52 s on Colab's preinstalled `uv`, falling back to `pip`) **in parallel** with downloading all Hugging Face models (`HF_XET_HIGH_PERFORMANCE=1`, automatically using a transiently forwarded `HF_TOKEN` or existing env var when set, or anonymous downloads when unset) and signed-URL assets, then starts (or reuses) ComfyUI on `127.0.0.1:8188`.
 
 - **SDXL single checkpoints**: set `"subdir": "checkpoints"` in `manifest.json` so files land in `/content/ComfyUI/models/checkpoints/`.
 - **Modern split-weight DiT models (Krea 2, MOSS Image, Flux, Qwen)**:
@@ -78,10 +86,10 @@ ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub
 
 ## 3. Auth-gated Civitai models / LoRAs
 
-- NSFW and restricted Civitai models return `307 /login?reason=download-auth` or `401` anonymously. Do not assume HF mirrors of Civitai creators are open — many are gated (`401 GatedRepoError`).
+- NSFW and restricted Civitai models return `307 /login?reason=download-auth` or `401` anonymously. Do not assume HF mirrors of Civitai creators are open — many are gated (`401 GatedRepoError`; export `HF_TOKEN` locally after accepting the repo terms to access them).
 - **Fast datacenter download pattern**:
   1. Create the API key at https://civitai.red/user/account/security (one-time; see Host prerequisites) and pass `--api-key-env CIVITAI_API_KEY` (recommended), or pipe browser cookies directly via stdout into `--cookie-stdin` / `--cookie-json-stdin` (avoid writing cookies to disk; if a temp file is unavoidable, delete it immediately and never commit it) when running `scripts/resolve_civitai.py` or `recipe.py build --resolve-civitai`.
-  2. Upload `manifest.json` via `colab_session.py upload-manifest` (cross-platform: uploads to `/content/manifest.json` and immediately deletes the local copy). On Colab, `run_comfy.py` deletes `/content/manifest.json` in a `try/finally` block right after reading it, downloads all URLs in parallel via `curl -fsSL`, and verifies SHA256.
+  2. Upload `manifest.json` via `colab_session.py upload-manifest` (cross-platform: attaches local `HF_TOKEN` transiently via a `0600` temp copy if set, uploads to `/content/manifest.json`, and deletes the temp copy in `try/finally` plus the local manifest on exit 0). On Colab, `run_comfy.py` deletes `/content/manifest.json` in a `try/finally` block right after reading it, passes any `HF_TOKEN` into `hf_hub_download` (scrubbing env right after downloads), downloads all URLs in parallel via `curl -fsSL`, and verifies SHA256.
 
 ## 4. Bundled reusable scripts (`scripts/`) & API workflow
 
@@ -89,8 +97,8 @@ All scripts under `scripts/` are workflow- and host-agnostic (stdlib-only locall
 
 | Script | Where it runs | Purpose |
 |---|---|---|
-| `scripts/colab_session.py` | Local | Host-independent `start` (L4→T4 fallback), `status` strip, `upload-manifest` (upload + delete local file on exit 0), `attach` (auto `--force` re-attach + `--log-out` appending across retries), `ttl` (detached local watchdog), and `stop` (with duration + CU bill). |
-| `scripts/run_comfy.py` | Colab | Single-SSH runner: clones ComfyUI + runs `uv pip` in parallel with HF (`HF_XET_HIGH_PERFORMANCE=1`) & signed-URL downloads (+ SHA256 verify & `try/finally` manifest delete) → starts/reuses ComfyUI → optional `--webui` cloudflared tunnel → runs all `--workflow` JSONs sequentially → prints `FILE: <relpath>`. |
+| `scripts/colab_session.py` | Local | Host-independent `start` (L4→T4 fallback), `status` strip, `upload-manifest` (transiently forwards local `HF_TOKEN` via `0600` temp copy if set; `--hf-token-env` / `--no-hf-token`; deletes temp copy in `try/finally` and local manifest on exit 0), `attach` (auto `--force` re-attach + `--log-out` appending across retries), `ttl` (detached local watchdog), and `stop` (with duration + CU bill). |
+| `scripts/run_comfy.py` | Colab | Single-SSH runner: reads & deletes manifest / optional `--hf-token-file` in `try/finally` → clones ComfyUI + runs `uv pip` in parallel with HF (`HF_XET_HIGH_PERFORMANCE=1`, authenticated when `HF_TOKEN` is forwarded or present in env, anonymous otherwise) & signed-URL downloads (+ SHA256 verify) → starts/reuses ComfyUI → optional `--webui` cloudflared tunnel → runs all `--workflow` JSONs sequentially → prints `FILE: <relpath>`. |
 | `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh`. |
 | `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
 | `scripts/sweep.py` | Local | Expands any ComfyUI PNG or workflow JSON into a Cartesian parameter/seed grid (`wf_01..wf_NN.json` + `grid.json`) via repeatable `--sweep NODE.KEY=V1,V2,...` and `--seeds N` or `--seed-list S1,S2`. |
@@ -114,7 +122,7 @@ Minimal schemas (for manual or ad-hoc runs without `recipe.py`):
 }
 ```
 
-`sources.json` (persisted inside `<recipes-dir>/<recipe-name>/`, never contains signed URLs or cookies):
+`sources.json` (persisted inside `<recipes-dir>/<recipe-name>/`, never contains signed URLs, cookies, or `HF_TOKEN`):
 
 ```json
 {
@@ -135,7 +143,7 @@ python scripts/colab_session.py start -s comfy --gpu T4 --try-l4 20
 python scripts/recipe.py --recipes-dir <recipes-dir> build <recipe-name> -o ./run --count 2 --resolve-civitai --api-key-env CIVITAI_API_KEY
 # (Or pipe browser cookies directly into `--cookie-json-stdin` without writing a file)
 
-# 2. Upload runner, watcher, manifest (auto-deletes local copy on exit 0), and workflows
+# 2. Upload runner, watcher, manifest (auto-forwards HF_TOKEN if set; deletes local copy on exit 0), and workflows
 colab upload -s comfy scripts/run_comfy.py /content/run_comfy.py
 colab upload -s comfy scripts/watch_gen.sh /content/watch_gen.sh
 python scripts/colab_session.py upload-manifest -s comfy ./run/manifest.json
