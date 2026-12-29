@@ -6,6 +6,7 @@ Subcommands:
   ask    [--image PATH] [--reset] [--remix] "<instruction>"
   idea   [--count N] [--theme TEXT] [--from-draft ID] [--save|--no-save]
   draft  list | get <ID> | copy <ID>
+  webui  [--port N] [--open] | --stop (alias: webui stop)
   status
   down
 
@@ -17,6 +18,8 @@ Everything is resolved relative to the skill root (parent of this script's dir).
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 import datetime
 import glob
 import hashlib
@@ -24,11 +27,15 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(SKILL_ROOT, "assets")
@@ -36,9 +43,12 @@ DRAFTS_DIR = os.path.join(SKILL_ROOT, "drafts")
 RUNTIME_DIR = os.path.join(SKILL_ROOT, ".runtime")
 STATE_PATH = os.path.join(RUNTIME_DIR, "state.json")
 HISTORY_PATH = os.path.join(RUNTIME_DIR, "history.json")
+WEBUI_PATH = os.path.join(RUNTIME_DIR, "webui.json")
+WEBUI_LOG_PATH = os.path.join(RUNTIME_DIR, "webui.log")
 
 DEFAULT_SESSION = os.environ.get("COLAB_VLM_SESSION", "vlm")
 DEFAULT_PORT = 9931
+DEFAULT_WEBUI_PORT = 9931
 DEFAULT_IDLE_TIMEOUT = 1500          # 25 minutes
 DEFAULT_WATCHDOG_INTERVAL = 60       # seconds
 DEFAULT_HEALTH_TIMEOUT = 900         # seconds to wait for llama-server /health
@@ -286,6 +296,363 @@ def require_state() -> dict:
     if not st or not st.get("session"):
         die("未发现运行中的 Colab VLM 会话（.runtime/state.json 不存在）。请先运行 `python scripts/colab_vlm.py up`。")
     return st
+
+
+# ---------------------------------------------------------------------------
+# Local WebUI tunnel (ssh -L over `colab ssh --proxy-mode`)
+# ---------------------------------------------------------------------------
+
+def local_pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # NEVER use os.kill(pid, 0) on Windows: Python maps it to TerminateProcess.
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def http_get(url: str, timeout: float = 3) -> tuple[int, str]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return e.code, body
+    except Exception as e:
+        return 0, repr(e)
+
+
+def port_in_use(host: str, port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect((host, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def choose_webui_port(requested: int | None) -> int:
+    if requested is not None:
+        requested = int(requested)
+        if not (1 <= requested <= 65535):
+            die("--port must be between 1 and 65535")
+        if port_in_use("127.0.0.1", requested):
+            die(f"本地端口 {requested} 已被占用；换一个端口或省略 --port 自动选择空闲端口。")
+        return requested
+    if not port_in_use("127.0.0.1", DEFAULT_WEBUI_PORT):
+        return DEFAULT_WEBUI_PORT
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def _colab_ssh_key_args() -> list[str]:
+    ssh_dir = os.path.join(os.path.expanduser("~"), ".ssh")
+    for name in ("id_ed25519", "id_ecdsa"):
+        priv = os.path.join(ssh_dir, name)
+        if os.path.isfile(priv):
+            return ["-i", priv]
+    return []
+
+
+def _ssh_null_device() -> str:
+    # Native Windows OpenSSH wants `nul`, but MSYS/Cygwin ssh (Git for
+    # Windows) treats `nul` as a regular file and writes ./nul. Same detection
+    # the colab CLI uses in _ssh_null_device().
+    if os.name != "nt":
+        return os.devnull
+    ssh_path = shutil.which("ssh")
+    if ssh_path:
+        bin_dir = os.path.dirname(ssh_path)
+        if any(os.path.exists(os.path.join(bin_dir, d)) for d in ("msys-2.0.dll", "cygwin1.dll")):
+            return "/dev/null"
+    return os.devnull
+
+
+def _proxy_command_string(session: str) -> str:
+    argv = resolve_colab_cmd() + ["ssh", "--proxy-mode", "-s", session]
+    if os.name == "nt":
+        # Git for Windows' ssh runs ProxyCommand through bash, which eats
+        # unquoted backslashes; forward slashes work for cmd.exe too.
+        parts = []
+        for a in argv:
+            a = a.replace("\\", "/")
+            if not a or any(ch in a for ch in ' \t"'):
+                a = '"' + a.replace('"', '\\"') + '"'
+            parts.append(a)
+        return " ".join(parts)
+    return shlex.join(argv)
+
+
+def build_tunnel_cmd(session: str, local_port: int) -> list[str]:
+    proxy = _proxy_command_string(session)
+    cmd = [
+        "ssh", "-N",
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{DEFAULT_PORT}",
+        "-o", f"ProxyCommand={proxy}",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", f"UserKnownHostsFile={_ssh_null_device()}",
+        "-o", "LogLevel=ERROR",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "BatchMode=yes",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+    ]
+    key_args = _colab_ssh_key_args()
+    if key_args:
+        cmd += key_args + ["-o", "IdentitiesOnly=yes"]
+    cmd.append("root@colab-runtime")
+    return cmd
+
+
+def wait_tunnel_ready(pid: int, port: int, timeout: float = 45) -> tuple[bool, str]:
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        if not local_pid_alive(pid):
+            return False, "ssh exited"
+        code, body = http_get(f"http://127.0.0.1:{port}/health", timeout=2)
+        if code == 200:
+            return True, body
+        if code:
+            last = f"HTTP {code}: {tail_text(body, 160)}"
+        else:
+            last = body
+        time.sleep(0.5)
+    return False, last or "timeout"
+
+
+def active_webui_tunnel() -> dict | None:
+    rec = read_json(WEBUI_PATH)
+    if not isinstance(rec, dict):
+        return None
+    try:
+        pid = int(rec.get("pid") or 0)
+        port = int(rec.get("port") or 0)
+    except Exception:
+        return None
+    if not pid or not port or not local_pid_alive(pid):
+        return None
+    rec["pid"] = pid
+    rec["port"] = port
+    return rec
+
+
+def stop_webui_tunnel() -> dict | None:
+    rec = read_json(WEBUI_PATH)
+    if not isinstance(rec, dict):
+        rec = None
+    if rec:
+        try:
+            pid = int(rec.get("pid") or 0)
+        except Exception:
+            pid = 0
+        if pid and local_pid_alive(pid):
+            kill_tree(pid)
+            deadline = time.time() + 5
+            while time.time() < deadline and local_pid_alive(pid):
+                time.sleep(0.2)
+            if local_pid_alive(pid):
+                kill_tree(pid)
+                time.sleep(0.5)
+    for path in (WEBUI_PATH, WEBUI_LOG_PATH):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return rec
+
+
+def call_infer_tunnel(port: int, messages: list[dict], params: dict, image_path: str | None = None, timeout: int = 900) -> dict:
+    msgs = copy.deepcopy(messages)
+    if image_path:
+        with open(image_path, "rb") as f:
+            raw = f.read()
+        mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        data_uri = "data:%s;base64,%s" % (mime, base64.b64encode(raw).decode("ascii"))
+        for m in reversed(msgs):
+            if m.get("role") == "user" and isinstance(m.get("content"), str):
+                m["content"] = [
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "text", "text": m["content"]},
+                ]
+                break
+    body = {
+        "model": "local",
+        "messages": msgs,
+        "stream": False,
+        "temperature": params.get("temperature", 0.35),
+        "top_p": params.get("top_p", 0.85),
+        "min_p": params.get("min_p", 0.05),
+        "max_tokens": int(params.get("max_tokens", 1024)),
+    }
+    for k in ("presence_penalty", "frequency_penalty", "repeat_penalty", "seed"):
+        if params.get(k) is not None:
+            body[k] = params[k]
+    if params.get("no_think", True):
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(port)}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw_resp = r.read().decode("utf-8", "replace")
+            status = r.status
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"webui tunnel inference failed HTTP {e.code}: {tail_text(err_body, 1000)}")
+    elapsed = time.time() - t0
+    data = json.loads(raw_resp)
+    choice = (data.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    raw_content = msg.get("content")
+    if isinstance(raw_content, list):
+        raw_content = "".join(p.get("text", "") for p in raw_content if isinstance(p, dict))
+    reasoning = msg.get("reasoning_content") or ""
+    if not isinstance(reasoning, str):
+        reasoning = json.dumps(reasoning, ensure_ascii=False)
+    return {
+        "ok": True,
+        "status": status,
+        "content": strip_thinking(raw_content or ""),
+        "content_raw_len": len(raw_content or ""),
+        "reasoning_len": len(reasoning),
+        "finish_reason": choice.get("finish_reason"),
+        "usage": data.get("usage"),
+        "timings": data.get("timings"),
+        "elapsed_s": round(elapsed, 2),
+        "via": "webui-tunnel",
+    }
+
+
+def _open_browser(url: str) -> None:
+    try:
+        import webbrowser
+        if not webbrowser.open(url):
+            log(f"could not open a browser automatically; open {url} manually")
+    except Exception as e:
+        log(f"browser open failed: {e}; open {url} manually")
+
+
+def cmd_webui(args: argparse.Namespace) -> None:
+    action = "stop" if getattr(args, "stop", False) or getattr(args, "action", None) == "stop" else "start"
+    if action == "stop":
+        rec = stop_webui_tunnel()
+        if rec and rec.get("pid"):
+            print(f"WEBUI_STOPPED pid={rec.get('pid')} port={rec.get('port')}")
+        else:
+            print("WEBUI_NOT_RUNNING")
+        return
+    state = require_state()
+    session = state.get("session") or DEFAULT_SESSION
+    sessions = list_sessions()
+    if not any(s["name"] == session for s in sessions):
+        die(f"Colab 会话 '{session}' 不在活动会话列表中（可能已被看门狗释放）；请先运行 `up`。")
+    rec = read_json(WEBUI_PATH)
+    if isinstance(rec, dict) and rec.get("pid") and local_pid_alive(rec.get("pid")):
+        port = int(rec.get("port") or DEFAULT_WEBUI_PORT)
+        if args.port is not None and int(args.port) != port:
+            die(f"webui 隧道已在端口 {port} 运行（pid {rec['pid']}）；如需换端口请先运行 `webui --stop`。")
+        url = f"http://127.0.0.1:{port}"
+        log(f"reusing existing webui tunnel pid={rec['pid']} port={port}")
+        print(url)
+        if args.open:
+            _open_browser(url)
+        return
+    if os.path.exists(WEBUI_PATH):
+        stop_webui_tunnel()
+    port = choose_webui_port(args.port)
+    cmd = build_tunnel_cmd(session, port)
+    log(f"starting ssh local forward 127.0.0.1:{port} -> 127.0.0.1:{DEFAULT_PORT} (session={session})")
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    log_fh = open(WEBUI_LOG_PATH, "wb")
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, close_fds=True)
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except FileNotFoundError:
+        log_fh.close()
+        die("未找到 `ssh` 客户端（OpenSSH）。请先安装 OpenSSH 并确保 `ssh` 在 PATH 中。")
+    log_fh.close()
+    rec = {
+        "pid": proc.pid,
+        "port": port,
+        "url": f"http://127.0.0.1:{port}",
+        "remote_port": DEFAULT_PORT,
+        "session": session,
+        "started_at": time.time(),
+        "started_at_iso": iso_now(),
+        "log": WEBUI_LOG_PATH,
+    }
+    atomic_write_json(WEBUI_PATH, rec)
+    ok, detail = wait_tunnel_ready(proc.pid, port, timeout=45)
+    if not ok:
+        try:
+            log_tail = tail_text(read_text(WEBUI_LOG_PATH), 600)
+        except Exception:
+            log_tail = ""
+        kill_tree(proc.pid)
+        for path in (WEBUI_PATH, WEBUI_LOG_PATH):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        die(f"webui 隧道启动失败（pid {proc.pid}: {detail}）；ssh 日志: {log_tail or '(empty)'}")
+    log(f"webui tunnel ready pid={proc.pid} port={port} health={tail_text(detail, 120)}")
+    print(rec["url"])
+    if args.open:
+        _open_browser(rec["url"])
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +1079,10 @@ def cmd_up(args):
         extra_flags = []
         if "--reasoning-budget" in help_text:
             extra_flags += ["--reasoning-budget", "0"]
+        if "--log-requests" in help_text:
+            # llama-server only logs per-request lines when this flag is on;
+            # the watchdog uses llama-server.log mtime to count WebUI traffic.
+            extra_flags += ["--log-requests"]
         cmd = [server_bin, "-m", main_local]
         if mmproj_local:
             cmd += ["--mmproj", mmproj_local]
@@ -991,6 +1362,7 @@ def cmd_watchdog(args):
         except Exception:
             pass
 
+    server_log = os.path.join(CPR_DIR, "llama-server.log")
     wlog("watchdog started pid=%d idle_timeout=%.0fs interval=%.0fs TBE_RUNTIME_ADDR=%r" % (os.getpid(), idle_timeout, interval, find_tbe_runtime_addr()))
     if not os.path.exists(LAST_ACTIVITY):
         touch_activity()
@@ -1006,6 +1378,16 @@ def cmd_watchdog(args):
             except Exception:
                 last = now
                 touch_activity()
+        # WebUI chats hit llama-server directly and never touch /tmp/last_activity.
+        # llama-server appends per-request timing lines to llama-server.log (by
+        # default in build 13368; --log-requests is added on builds that gate it),
+        # so the log's mtime is a reliable proxy for "someone is chatting in the WebUI".
+        try:
+            log_mtime = os.path.getmtime(server_log)
+            if log_mtime > last:
+                last = log_mtime
+        except Exception:
+            pass
         idle = now - last
         wlog("check idle=%.0fs timeout=%.0fs" % (idle, idle_timeout))
         if idle >= idle_timeout:
@@ -1535,6 +1917,16 @@ def cmd_up(args: argparse.Namespace) -> None:
     existing = next((s for s in sessions if s["name"] == session), None)
 
     if existing and state and state.get("session") == session:
+        tun = active_webui_tunnel()
+        if tun:
+            code, _body = http_get(f"http://127.0.0.1:{int(tun['port'])}/health", timeout=3)
+            if code == 200:
+                log("reusing healthy running VLM runtime (via local webui tunnel)")
+                print("VLM_UP_OK (already running)")
+                print_up_summary(state)
+                return
+            log(f"webui tunnel health check failed (HTTP {code}); stopping tunnel before ssh check")
+            stop_webui_tunnel()
         try:
             st = ssh_json(session, ["python3", REMOTE_BUNDLE_PATH, "status"], timeout=45, retries=0)
             if st.get("health_code") == 200 and st.get("llama_alive"):
@@ -1544,6 +1936,11 @@ def cmd_up(args: argparse.Namespace) -> None:
                 return
         except Exception as e:
             log(f"existing session not healthy ({e}); re-bootstrapping on it")
+
+    if os.path.exists(WEBUI_PATH):
+        rec = stop_webui_tunnel()
+        if rec and rec.get("pid"):
+            log(f"stopped local webui tunnel (pid={rec.get('pid')}) before bootstrap/ssh checks")
 
     balance_before = get_balance()
     gpu_requested = requested
@@ -1676,22 +2073,31 @@ def cmd_ask(args: argparse.Namespace) -> None:
     if not isinstance(history, list):
         history = []
 
+    tunnel = active_webui_tunnel()
     remote_image = None
+    tunnel_image = None
     local_tmp_image = None
     if args.image:
         prepared = prepare_local_image(args.image)
         if prepared != args.image:
             local_tmp_image = prepared
-        with open(prepared, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()[:10]
-        remote_image = f"/tmp/cpr_ref_{digest}.jpg"
-        log(f"uploading reference image ({os.path.getsize(prepared) / 1024:.0f} KB) -> {remote_image}")
-        upload_file(session, prepared, remote_image)
-        if local_tmp_image:
+        if tunnel:
+            tunnel_image = prepared
+            log(f"webui tunnel active: embedding reference image ({os.path.getsize(prepared) / 1024:.0f} KB) locally (no ssh/upload)")
+        else:
+            with open(prepared, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:10]
+            remote_image = f"/tmp/cpr_ref_{digest}.jpg"
+            log(f"uploading reference image ({os.path.getsize(prepared) / 1024:.0f} KB) -> {remote_image}")
             try:
-                os.remove(local_tmp_image)
-            except OSError:
-                pass
+                upload_file(session, prepared, remote_image)
+            finally:
+                if local_tmp_image:
+                    try:
+                        os.remove(local_tmp_image)
+                    except OSError:
+                        pass
+                    local_tmp_image = None
 
     parts = []
     if args.remix:
@@ -1720,9 +2126,19 @@ def cmd_ask(args: argparse.Namespace) -> None:
     remember_user = ("[reference image attached]\n" + user_text) if args.image else user_text
     params = {"temperature": 0.35, "top_p": 0.85, "min_p": 0.05, "max_tokens": 1024, "no_think": True}
 
-    log(f"requesting prompt ({'vision' if remote_image else 'text'}, {len(history) // 2} history turns) ...")
+    log(f"requesting prompt ({'vision' if (remote_image or tunnel_image) else 'text'}, {len(history) // 2} history turns{', via webui tunnel' if tunnel else ''}) ...")
     t0 = time.time()
-    res = call_infer(session, messages, params, image_path=remote_image)
+    try:
+        if tunnel:
+            res = call_infer_tunnel(int(tunnel["port"]), messages, params, image_path=tunnel_image)
+        else:
+            res = call_infer(session, messages, params, image_path=remote_image)
+    finally:
+        if local_tmp_image:
+            try:
+                os.remove(local_tmp_image)
+            except OSError:
+                pass
     prompt = clean_prompt_output(res.get("content") or "")
     if not prompt:
         raise RuntimeError(
@@ -1800,7 +2216,12 @@ def _idea_params(count: int) -> dict:
 
 def _idea_call_and_parse(session: str, system_prompt: str, user_prompt: str, count: int) -> list[dict]:
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
-    res = call_infer(session, messages, _idea_params(count))
+    tunnel = active_webui_tunnel()
+    if tunnel:
+        log("idea: webui tunnel active, calling llama-server via local forward (no ssh)")
+        res = call_infer_tunnel(int(tunnel["port"]), messages, _idea_params(count))
+    else:
+        res = call_infer(session, messages, _idea_params(count))
     log(f"idea call done in {res.get('elapsed_s')}s finish={res.get('finish_reason')} reasoning_len={res.get('reasoning_len')} raw_len={res.get('content_raw_len')}")
     return parse_idea_json(res.get("content") or "")
 
@@ -1992,7 +2413,18 @@ def cmd_status(args: argparse.Namespace) -> None:
     state = load_state()
     sessions = list_sessions()
     usage = get_usage()
+    webui_rec = read_json(WEBUI_PATH)
+    if not isinstance(webui_rec, dict):
+        webui_rec = None
+    webui_alive = bool(webui_rec and webui_rec.get("pid") and local_pid_alive(webui_rec.get("pid")))
     print(f"local_state: {'present' if state else 'missing'}")
+    if webui_alive:
+        wport = int(webui_rec.get("port") or DEFAULT_WEBUI_PORT)
+        print(f"webui: running (pid {webui_rec.get('pid')}, port {wport}, url http://127.0.0.1:{wport}, started_at {webui_rec.get('started_at_iso', '?')})")
+    elif webui_rec:
+        print(f"webui: stopped (stale record, pid {webui_rec.get('pid')})")
+    else:
+        print("webui: stopped")
     if state:
         session = state.get("session")
         print(f"session: {session}")
@@ -2010,7 +2442,12 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"idle_timeout_s: {state.get('idle_timeout')}")
         sess = next((s for s in sessions if s["name"] == session), None)
         print(f"colab_session: {'active ' + sess['id'] + ' ' + sess['hardware'] if sess else 'not_found'}")
-        if sess:
+        if sess and webui_alive:
+            wport = int(webui_rec.get("port") or DEFAULT_WEBUI_PORT)
+            code, _body = http_get(f"http://127.0.0.1:{wport}/health", timeout=3)
+            print(f"health: HTTP {code} (via local webui tunnel)")
+            print("remote_check: skipped (webui tunnel holds the single ssh slot; run `webui --stop` for ssh-based status)")
+        elif sess:
             try:
                 st = ssh_json(session, ["python3", REMOTE_BUNDLE_PATH, "status"], timeout=60, retries=1)
                 print(f"health: HTTP {st.get('health_code')}")
@@ -2037,6 +2474,10 @@ def cmd_status(args: argparse.Namespace) -> None:
 def cmd_down(args: argparse.Namespace) -> None:
     state = load_state()
     session = (state or {}).get("session") or DEFAULT_SESSION
+    webui_rec = stop_webui_tunnel()
+    if webui_rec:
+        log(f"stopped local webui tunnel (pid={webui_rec.get('pid')} port={webui_rec.get('port')})")
+        time.sleep(1)
     sessions_before = list_sessions()
     sess = next((s for s in sessions_before if s["name"] == session), None)
     remote_summary = None
@@ -2137,6 +2578,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc = draft_sub.add_parser("copy", help="Copy a draft's prompt to the system clipboard")
     p_dc.add_argument("draft_id", help="Draft ID")
     p_dc.set_defaults(func=cmd_draft)
+
+    p_webui = sub.add_parser("webui", help="Start a local 127.0.0.1 SSH tunnel to the remote llama-server WebUI (or --stop it)")
+    p_webui.add_argument("action", nargs="?", choices=["stop"], help="Use `webui stop` (alias of `webui --stop`) to stop the tunnel")
+    p_webui.add_argument("--port", type=int, default=None, help="Local port to bind on 127.0.0.1 (default: 9931, or a free port if 9931 is busy)")
+    p_webui.add_argument("--open", action="store_true", help="Open the WebUI URL in the local default browser")
+    p_webui.add_argument("--stop", action="store_true", help="Stop the local webui tunnel and release its port")
+    p_webui.set_defaults(func=cmd_webui)
 
     p_status = sub.add_parser("status", help="Show local state, Colab session status, GPU/repo, and remote /health")
     p_status.set_defaults(func=cmd_status)
