@@ -1,0 +1,49 @@
+{
+  "framing": [
+    "extreme low-angle wide shot",
+    "tight over-the-shoulder perspective",
+    "framed through a half-open doorway or blinds",
+    "intimate mirror reflection composition",
+    "high-angle candid overhead shot",
+    "off-center medium close-up with shallow depth of field"
+  ],
+  "setting": [
+    "steam-filled vintage tiled bathhouse",
+    "sun-drenched dilapidated greenhouse with overgrown vines",
+    "narrow retro motel corridor at dusk",
+    "rain-streaked high-rise balcony overlooking hazy lights",
+    "cluttered painter's studio with drop cloths",
+    "minimalist brutalist concrete interior with a single skylight"
+  ],
+  "lighting": [
+    "harsh midday sunlight casting crisp venetian blind stripes",
+    "warm golden-hour backlight with heavy rim glow",
+    "flickering cool-white fluorescent overhead light",
+    "single candle casting deep chiaroscuro shadows",
+    "overcast diffuse window light with cool blue shadows",
+    "split complementary tungsten warm and twilight blue lighting"
+  ],
+  "texture_state": [
+    "damp linen clinging lightly to skin",
+    "sheer translucent silk catching backlight",
+    "glossy patent leather with sharp specular reflections",
+    "fine droplets of water glistening on collarbone and shoulders",
+    "tousled messy hair stuck slightly across cheek",
+    "coarse knit wool contrasted against bare skin"
+  ],
+  "action_mood": [
+    "caught mid-turn looking back over the shoulder",
+    "languid unguarded stretch leaning against a wall",
+    "restrained direct eye contact with parted lips",
+    "head tilted down lost in quiet thought",
+    "suddenly paused mid-motion as if interrupted",
+    "relaxed candid posture adjusting clothing"
+  ],
+  "medium": [
+    "35mm coarse-grain candid film photograph",
+    "raw direct-flash compact camera snapshot aesthetic",
+    "vintage soft-focus portrait lens with subtle halation",
+    "natural-light documentary still frame",
+    "anamorphic cinematic widescreen still"
+  ]
+}
