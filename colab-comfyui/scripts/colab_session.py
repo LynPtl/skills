@@ -9,16 +9,22 @@ any external scheduler or agent host):
     `HF_TOKEN` via a transient `0600` copy when set, never on CLI) and deletes
     the local manifest on exit 0.
   - `attach`: runs a single-line `colab ssh` command with automatic idempotent
-    `--force` re-attach on transient proxy disconnects (Broken pipe).
+    `--force` re-attach on transient proxy disconnects (Broken pipe), and
+    records emitted `FILE:` outputs as pending downloads.
+  - `download`: downloads recorded pending outputs (or explicit `--file`s)
+    from `/content/ComfyUI/output/`, verifies non-empty local files, and clears
+    them from the session's pending-download guard.
   - `webui`: opens (or stops) a local loopback-only SSH tunnel (127.0.0.1) to
     ComfyUI WebUI, optionally bootstrapping ComfyUI with `--preview-only` and
     converting/uploading an API or UI workflow JSON into ComfyUI's sidebar.
   - `ttl`: spawns a detached local background watchdog that stops ONLY the
     named session after N minutes unless renewed or stopped first.
-  - `status`: prints active sessions, WebUI tunnel state, live burn rate, CU
-    balance, and TTL.
-  - `stop`: stops any local WebUI tunnel and TTL watchdog, stops the named
-    session (or `--all`), and prints elapsed time + actual CU spent + balance.
+  - `status`: prints active sessions, WebUI tunnel state, pending downloads,
+    live burn rate, CU balance, and TTL.
+  - `stop`: refuses to stop a running session that still has unverified pending
+    downloads (unless `--force`), stops any local WebUI tunnel and TTL
+    watchdog, stops the named session (or `--all`), and prints elapsed time +
+    actual CU spent + balance.
 """
 
 import argparse
@@ -74,6 +80,7 @@ DEFAULT_COLAB_TIMEOUTS: dict[str, int] = {
     "usage": 60,
     "stop": 180,
     "upload": 180,
+    "download": 180,
     "new": 180,
 }
 
@@ -157,6 +164,64 @@ def save_state(path: str, state: dict) -> None:
     os.replace(tmp, path)
 
 
+def normalize_rel_output_path(raw: str) -> str:
+    """Normalize a ComfyUI output relative path and reject traversal/absolute paths."""
+    rel = raw.strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/") or os.path.isabs(rel) or ":" in rel.split("/")[0]:
+        raise ValueError(f"Unsafe output path: {raw!r}")
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Unsafe output path: {raw!r}")
+    return "/".join(parts)
+
+
+def _record_pending_downloads(state_file: str, session: str, rel_paths: list[str]) -> list[str]:
+    if not rel_paths or not session or session == "?":
+        return []
+    state = load_state(state_file)
+    entry = state["sessions"].get(session, {})
+    existing = list(entry.get("pending_downloads") or [])
+    seen = set(existing)
+    added = False
+    for raw in rel_paths:
+        try:
+            norm = normalize_rel_output_path(raw)
+        except ValueError:
+            continue
+        if norm not in seen:
+            existing.append(norm)
+            seen.add(norm)
+            added = True
+    if not added:
+        return existing
+    state["sessions"].setdefault(session, {})["pending_downloads"] = existing
+    save_state(state_file, state)
+    return existing
+
+
+def _clear_pending_downloads(state_file: str, session: str, downloaded: list[str]) -> list[str]:
+    state = load_state(state_file)
+    entry = state["sessions"].get(session)
+    if not entry:
+        return []
+    done_set = set(downloaded)
+    remaining = [p for p in (entry.get("pending_downloads") or []) if p not in done_set]
+    if remaining:
+        entry["pending_downloads"] = remaining
+    else:
+        entry.pop("pending_downloads", None)
+    save_state(state_file, state)
+    return remaining
+
+
+def _format_pending_list(pending: list[str], limit: int = 8) -> str:
+    if len(pending) <= limit:
+        return ", ".join(pending)
+    return ", ".join(pending[:limit]) + f", ... (+{len(pending) - limit} more)"
+
+
 def cancel_ttl_entry(entry: dict) -> None:
     pid = entry.get("ttl_pid")
     if pid and pid != os.getpid():
@@ -229,6 +294,7 @@ def cmd_start(args: argparse.Namespace) -> None:
 
         entry = state["sessions"].setdefault(args.session, {})
         cancel_ttl_entry(entry)
+        entry.pop("pending_downloads", None)
         entry["started_at"] = time.time()
         entry["start_balance"] = usage_before.get("balance")
         save_state(args.state_file, state)
@@ -264,6 +330,9 @@ def cmd_status(args: argparse.Namespace) -> None:
         if not is_unnamed:
             w_info = webui_tunnel.inspect_webui_tunnel(sdir, s["name"])
             print(f"    {webui_tunnel.format_webui_status(w_info)}")
+            pending = st.get("pending_downloads") or []
+            if pending:
+                print(f"    pending downloads: {len(pending)} ({_format_pending_list(pending)})")
     if args.session and args.session != "?" and args.session not in seen_names:
         w_info = webui_tunnel.inspect_webui_tunnel(sdir, args.session)
         if w_info.get("state") in ("running", "stale"):
@@ -282,6 +351,39 @@ def cmd_stop(args: argparse.Namespace) -> None:
     else:
         matched = [s for s in sessions_before if s["name"] == args.session or s["id"] == args.session]
         targets = [(s["name"], s["id"]) for s in matched] if matched else [(args.session, None)]
+
+    blocked: list[tuple[str, list[str]]] = []
+    for name, sess_id in targets:
+        if sess_id is None or not name or name == "?":
+            continue
+        pending = list(state["sessions"].get(name, {}).get("pending_downloads") or [])
+        if pending:
+            blocked.append((name, pending))
+
+    if blocked and not args.force:
+        for name, pending in blocked:
+            print(
+                f"REFUSED: session [{name}] has {len(pending)} unverified output file(s) pending download: "
+                f"{_format_pending_list(pending)}",
+                file=sys.stderr,
+            )
+            print(
+                f"  Download first: python scripts/colab_session.py download -s {name} -o ./out",
+                file=sys.stderr,
+            )
+            print(
+                f"  Or if already downloaded / intentionally discarding: python scripts/colab_session.py stop -s {name} --force",
+                file=sys.stderr,
+            )
+        raise SystemExit(2)
+
+    if blocked and args.force:
+        for name, pending in blocked:
+            print(
+                f"WARN: force-stopping [{name}] with {len(pending)} unconfirmed download(s): "
+                f"{_format_pending_list(pending)}",
+                file=sys.stderr,
+            )
 
     stopped = []
     for name, sess_id in targets:
@@ -409,6 +511,7 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
     usage_after = parse_usage(run_colab(base, ["usage"]).stdout)
     started_at = entry.get("started_at")
     start_bal = entry.get("start_balance")
+    pending = list(entry.get("pending_downloads") or [])
     state["sessions"].pop(args.session, None)
     save_state(args.state_file, state)
 
@@ -419,8 +522,13 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
     )
     dur_s = f"{(time.time() - started_at) / 60.0:.1f}m" if started_at else "?m"
     bal_s = f"{usage_after['balance']:.2f} CU" if usage_after.get("balance") is not None else "? CU"
+    pending_note = (
+        f" | unverified_pending_downloads={len(pending)} ({_format_pending_list(pending)})" if pending else ""
+    )
     with open(receipt, "w", encoding="utf-8") as f:
-        f.write(f"{now_str} | auto-stopped [{args.session}] | duration={dur_s} | spent={spent_s} | balance={bal_s}\n")
+        f.write(
+            f"{now_str} | auto-stopped [{args.session}] | duration={dur_s} | spent={spent_s} | balance={bal_s}{pending_note}\n"
+        )
 
 
 def resolve_hf_token(env_name: str | None = None, disable: bool = False) -> tuple[str | None, str | None]:
@@ -509,9 +617,12 @@ def run_attach_ssh(
     force: bool = False,
     log_out: str | None = None,
     out_stream=None,
+    state_file: str | None = None,
 ) -> None:
     stream = out_stream if out_stream is not None else sys.stdout
     log_fh = None
+    seen_files: list[str] = []
+    seen_files_set: set[str] = set()
     if log_out:
         os.makedirs(os.path.dirname(os.path.abspath(log_out)), exist_ok=True)
         log_fh = open(log_out, "w", encoding="utf-8")
@@ -539,7 +650,14 @@ def run_attach_ssh(
                 if log_fh is not None:
                     log_fh.write(line)
                     log_fh.flush()
-                if "=== DONE ===" in line or line.startswith("FILE:") or line.startswith("PREVIEW_READY"):
+                stripped = line.strip()
+                if stripped.startswith("FILE:"):
+                    rel = stripped[len("FILE:"):].strip()
+                    if rel and rel not in seen_files_set:
+                        seen_files.append(rel)
+                        seen_files_set.add(rel)
+                    saw_done = True
+                elif "=== DONE ===" in line or line.startswith("PREVIEW_READY"):
                     saw_done = True
                 if "=== EXITED_EARLY ===" in line:
                     saw_early_exit = True
@@ -558,6 +676,16 @@ def run_attach_ssh(
     finally:
         if log_fh is not None:
             log_fh.close()
+        if state_file and seen_files:
+            pending = _record_pending_downloads(state_file, session, seen_files)
+            if pending:
+                print(
+                    f"[colab_session] DOWNLOAD_REQUIRED: {len(pending)} file(s) pending download on [{session}] "
+                    f"({_format_pending_list(pending)}). Run `python scripts/colab_session.py download -s {session} -o ./out` "
+                    f"before `stop`.",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
 
 def cmd_attach(args: argparse.Namespace) -> None:
@@ -575,7 +703,72 @@ def cmd_attach(args: argparse.Namespace) -> None:
         force=args.force,
         log_out=args.log_out,
         out_stream=sys.stdout,
+        state_file=args.state_file,
     )
+
+
+def cmd_download(args: argparse.Namespace) -> None:
+    base = resolve_colab_cmd(args.colab)
+    state = load_state(args.state_file)
+    entry = state["sessions"].get(args.session, {})
+    raw_files = list(args.file) if args.file else list(entry.get("pending_downloads") or [])
+    if not raw_files:
+        print(f"NO_PENDING_DOWNLOADS [{args.session}]")
+        return
+
+    targets: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_files:
+        try:
+            norm = normalize_rel_output_path(raw)
+        except ValueError as e:
+            raise SystemExit(str(e))
+        if norm not in seen:
+            targets.append(norm)
+            seen.add(norm)
+
+    out_dir = os.path.abspath(args.output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    remote_root = args.remote_output_dir.rstrip("/")
+
+    downloaded: list[str] = []
+    failed: list[str] = []
+    for rel in targets:
+        remote_path = f"{remote_root}/{rel}"
+        local_path = os.path.join(out_dir, *rel.split("/"))
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        res = run_colab(base, ["download", "-s", args.session, remote_path, local_path])
+        if res.returncode != 0:
+            if res.stdout:
+                sys.stderr.write(res.stdout)
+            if res.stderr:
+                sys.stderr.write(res.stderr)
+            print(f"DOWNLOAD_FAILED {rel} (rc={res.returncode})", file=sys.stderr)
+            failed.append(rel)
+            continue
+        if not os.path.isfile(local_path) or os.path.getsize(local_path) <= 0:
+            print(f"DOWNLOAD_FAILED {rel} (local file missing or empty: {local_path})", file=sys.stderr)
+            failed.append(rel)
+            continue
+        size = os.path.getsize(local_path)
+        downloaded.append(rel)
+        print(f"DOWNLOADED {rel} -> {local_path} ({size} bytes)")
+
+    remaining = (
+        list(entry.get("pending_downloads") or [])
+        if args.keep_pending
+        else _clear_pending_downloads(args.state_file, args.session, downloaded)
+    )
+
+    if failed:
+        raise SystemExit(
+            f"FAILED downloading {len(failed)}/{len(targets)} file(s) from [{args.session}]: "
+            f"{_format_pending_list(failed)}. Remaining pending: {len(remaining)}."
+        )
+    if remaining:
+        print(f"PARTIAL_DOWNLOAD [{args.session}] downloaded={len(downloaded)} remaining={len(remaining)}")
+    else:
+        print(f"ALL_DOWNLOADED [{args.session}] count={len(downloaded)} dir={out_dir}")
 
 
 def _probe_remote_comfy(base: list[str], session: str, remote_port: int) -> bool:
@@ -760,6 +953,11 @@ def main() -> None:
     p_stop = sub.add_parser("stop", help="Stop a named session (or --all) and print CU bill")
     p_stop.add_argument("-s", "--session", default="comfy")
     p_stop.add_argument("--all", action="store_true", help="Stop all active sessions on the account")
+    p_stop.add_argument(
+        "--force",
+        action="store_true",
+        help="Stop even if recorded FILE: outputs have not been verified as downloaded",
+    )
     p_stop.set_defaults(func=cmd_stop)
 
     p_ttl = sub.add_parser("ttl", help="Arm a host-independent background auto-stop watchdog (0 cancels)")
@@ -791,6 +989,22 @@ def main() -> None:
     p_att.add_argument("--log-out", help="Tee output to a local log file (for recipe.py record-timing --from-log)")
     p_att.add_argument("remote_cmd", nargs=argparse.REMAINDER)
     p_att.set_defaults(func=cmd_attach)
+
+    p_dl = sub.add_parser(
+        "download",
+        help="Download pending (or explicit --file) ComfyUI outputs, verify size > 0, and clear the stop guard",
+    )
+    p_dl.add_argument("-s", "--session", default="comfy")
+    p_dl.add_argument("-o", "--output-dir", required=True, help="Local directory to save downloaded outputs")
+    p_dl.add_argument(
+        "--file",
+        action="append",
+        default=[],
+        help="Specific relative path under /content/ComfyUI/output (repeatable; defaults to all recorded pending files)",
+    )
+    p_dl.add_argument("--remote-output-dir", default="/content/ComfyUI/output")
+    p_dl.add_argument("--keep-pending", action="store_true", help="Do not clear pending_downloads after download")
+    p_dl.set_defaults(func=cmd_download)
 
     p_webui = sub.add_parser(
         "webui",
