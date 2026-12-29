@@ -28,13 +28,19 @@ if [ -z "$PID" ]; then
 fi
 
 for i in $(seq 1 "$MAX_TICKS"); do
-  if grep -q "^FILE:" "$LOG" 2>/dev/null; then
+  if grep -qE "^(FILE:|PREVIEW_READY)" "$LOG" 2>/dev/null; then
     echo "=== DONE ==="
     cat "$LOG"
     ls -lh /content/ComfyUI/output 2>/dev/null || true
     exit 0
   fi
   if ! kill -0 "$PID" 2>/dev/null; then
+    if grep -qE "^(FILE:|PREVIEW_READY)" "$LOG" 2>/dev/null; then
+      echo "=== DONE ==="
+      cat "$LOG"
+      ls -lh /content/ComfyUI/output 2>/dev/null || true
+      exit 0
+    fi
     echo "=== EXITED_EARLY ==="
     cat "$LOG" 2>/dev/null || true
     echo "=== comfy.log tail ==="

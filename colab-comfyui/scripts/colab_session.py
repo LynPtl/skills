@@ -10,11 +10,15 @@ any external scheduler or agent host):
     the local manifest on exit 0.
   - `attach`: runs a single-line `colab ssh` command with automatic idempotent
     `--force` re-attach on transient proxy disconnects (Broken pipe).
+  - `webui`: opens (or stops) a local loopback-only SSH tunnel (127.0.0.1) to
+    ComfyUI WebUI, optionally bootstrapping ComfyUI with `--preview-only` and
+    converting/uploading an API or UI workflow JSON into ComfyUI's sidebar.
   - `ttl`: spawns a detached local background watchdog that stops ONLY the
     named session after N minutes unless renewed or stopped first.
-  - `status`: prints active sessions, live burn rate, CU balance, and TTL.
-  - `stop`: cancels any local TTL watchdog, stops the named session (or `--all`),
-    and prints elapsed time + actual CU spent + updated balance.
+  - `status`: prints active sessions, WebUI tunnel state, live burn rate, CU
+    balance, and TTL.
+  - `stop`: stops any local WebUI tunnel and TTL watchdog, stops the named
+    session (or `--all`), and prints elapsed time + actual CU spent + balance.
 """
 
 import argparse
@@ -28,6 +32,13 @@ import subprocess
 import sys
 import tempfile
 import time
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import api_to_ui  # noqa: E402
+import webui_tunnel  # noqa: E402
 
 
 def default_state_file() -> str:
@@ -195,29 +206,50 @@ def cmd_start(args: argparse.Namespace) -> None:
     print(format_status_strip(sessions_now, usage_now, state, focus=args.session))
 
 
+def state_dir_for(state_file: str) -> str:
+    d = os.path.dirname(os.path.abspath(state_file))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     base = resolve_colab_cmd(args.colab)
     state = load_state(args.state_file)
+    sdir = state_dir_for(args.state_file)
     s_res = run_colab(base, ["sessions"])
     u_res = run_colab(base, ["usage"])
     sessions = parse_sessions(s_res.stdout)
     usage = parse_usage(u_res.stdout)
+    seen_names = set()
     for s in sessions:
+        seen_names.add(s["name"])
         st = state["sessions"].get(s["name"], {})
         exp = st.get("ttl_expires_at")
         ttl_s = f" ttl={datetime.datetime.fromtimestamp(exp).strftime('%H:%M:%S')}" if exp and exp > time.time() else ""
         print(f"  [{s['name']}] {s['hardware']} ({s['id']}){ttl_s}")
+        w_info = webui_tunnel.inspect_webui_tunnel(sdir, s["name"])
+        print(f"    {webui_tunnel.format_webui_status(w_info)}")
+    if args.session and args.session not in seen_names:
+        w_info = webui_tunnel.inspect_webui_tunnel(sdir, args.session)
+        if w_info.get("state") in ("running", "stale"):
+            print(f"  [{args.session}] {webui_tunnel.format_webui_status(w_info)}")
     print(format_status_strip(sessions, usage, state, focus=args.session))
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
     base = resolve_colab_cmd(args.colab)
     state = load_state(args.state_file)
+    sdir = state_dir_for(args.state_file)
     sessions_before = parse_sessions(run_colab(base, ["sessions"]).stdout)
 
     targets = [s["name"] for s in sessions_before] if args.all else [args.session]
     stopped = []
     for name in targets:
+        stopped_tunnel = webui_tunnel.stop_webui_tunnel(sdir, name, wait_remote_release=True)
+        if stopped_tunnel:
+            print(
+                f"WEBUI_STOPPED [{name}] pid={stopped_tunnel.get('pid')} port={stopped_tunnel.get('port')}"
+            )
         entry = state["sessions"].get(name, {})
         cancel_ttl_entry(entry)
         if any(s["name"] == name for s in sessions_before):
@@ -305,6 +337,7 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
         return  # Renewed or manually stopped
 
     base = resolve_colab_cmd(args.colab)
+    webui_tunnel.stop_webui_tunnel(state_dir_for(args.state_file), args.session, wait_remote_release=False)
     sessions_before = parse_sessions(run_colab(base, ["sessions"]).stdout)
     if not any(s["name"] == args.session for s in sessions_before):
         state["sessions"].pop(args.session, None)
@@ -409,25 +442,27 @@ def cmd_upload_manifest(args: argparse.Namespace) -> None:
             print(f"WARN: uploaded but failed to delete {args.local_path}: {e}", file=sys.stderr)
 
 
-def cmd_attach(args: argparse.Namespace) -> None:
-    base = resolve_colab_cmd(args.colab)
-    remote = args.remote_cmd
-    if remote and remote[0] == "--":
-        remote = remote[1:]
-    if not remote:
-        raise SystemExit("Pass the remote command after `--`, e.g. `-- bash /content/watch_gen.sh`")
-
+def run_attach_ssh(
+    base: list[str],
+    session: str,
+    remote: list[str],
+    retries: int = 2,
+    force: bool = False,
+    log_out: str | None = None,
+    out_stream=None,
+) -> None:
+    stream = out_stream if out_stream is not None else sys.stdout
     log_fh = None
-    if args.log_out:
-        os.makedirs(os.path.dirname(os.path.abspath(args.log_out)), exist_ok=True)
-        log_fh = open(args.log_out, "w", encoding="utf-8")
+    if log_out:
+        os.makedirs(os.path.dirname(os.path.abspath(log_out)), exist_ok=True)
+        log_fh = open(log_out, "w", encoding="utf-8")
 
     try:
-        for attempt in range(1, args.retries + 2):
+        for attempt in range(1, retries + 2):
             ssh_args = ["ssh"]
-            if attempt > 1 or args.force:
+            if attempt > 1 or force:
                 ssh_args.append("--force")
-            ssh_args += ["-s", args.session, "--"] + remote
+            ssh_args += ["-s", session, "--"] + remote
             proc = subprocess.Popen(
                 base + ssh_args,
                 stdout=subprocess.PIPE,
@@ -440,23 +475,23 @@ def cmd_attach(args: argparse.Namespace) -> None:
             saw_early_exit = False
             assert proc.stdout is not None
             for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
+                stream.write(line)
+                stream.flush()
                 if log_fh is not None:
                     log_fh.write(line)
                     log_fh.flush()
-                if "=== DONE ===" in line or line.startswith("FILE:"):
+                if "=== DONE ===" in line or line.startswith("FILE:") or line.startswith("PREVIEW_READY"):
                     saw_done = True
                 if "=== EXITED_EARLY ===" in line:
                     saw_early_exit = True
             rc = proc.wait()
             if rc == 0 or saw_done:
                 return
-            if saw_early_exit or attempt > args.retries:
+            if saw_early_exit or attempt > retries:
                 raise SystemExit(rc or 1)
-            msg = f"[colab_session] SSH disconnected (rc={rc}); re-attaching ({attempt}/{args.retries})...\n"
-            sys.stdout.write(msg)
-            sys.stdout.flush()
+            msg = f"[colab_session] SSH disconnected (rc={rc}); re-attaching ({attempt}/{retries})...\n"
+            stream.write(msg)
+            stream.flush()
             if log_fh is not None:
                 log_fh.write(msg)
                 log_fh.flush()
@@ -464,6 +499,186 @@ def cmd_attach(args: argparse.Namespace) -> None:
     finally:
         if log_fh is not None:
             log_fh.close()
+
+
+def cmd_attach(args: argparse.Namespace) -> None:
+    base = resolve_colab_cmd(args.colab)
+    remote = args.remote_cmd
+    if remote and remote[0] == "--":
+        remote = remote[1:]
+    if not remote:
+        raise SystemExit("Pass the remote command after `--`, e.g. `-- bash /content/watch_gen.sh`")
+    run_attach_ssh(
+        base=base,
+        session=args.session,
+        remote=remote,
+        retries=args.retries,
+        force=args.force,
+        log_out=args.log_out,
+        out_stream=sys.stdout,
+    )
+
+
+def _probe_remote_comfy(base: list[str], session: str, remote_port: int) -> bool:
+    probe_cmd = (
+        f"curl -fsS --max-time 2 http://127.0.0.1:{int(remote_port)}/api/system_stats "
+        ">/dev/null 2>&1 && echo COMFY_UP || echo COMFY_DOWN"
+    )
+    res = run_colab(base, ["ssh", "--force", "-s", session, "--", "bash", "-lc", probe_cmd], timeout=30)
+    return "COMFY_UP" in (res.stdout or "")
+
+
+def _bootstrap_preview_comfy(
+    base: list[str],
+    session: str,
+    remote_port: int,
+    skip_deps: bool = False,
+) -> None:
+    run_comfy_local = os.path.join(_SCRIPTS_DIR, "run_comfy.py")
+    watch_gen_local = os.path.join(_SCRIPTS_DIR, "watch_gen.sh")
+    print(f"[webui] uploading runner scripts to session '{session}' for --preview-only setup...", file=sys.stderr, flush=True)
+    for local_p, remote_p in (
+        (run_comfy_local, "/content/run_comfy.py"),
+        (watch_gen_local, "/content/watch_gen.sh"),
+    ):
+        res = run_colab(base, ["upload", "-s", session, local_p, remote_p])
+        if res.returncode != 0:
+            sys.stderr.write(res.stdout + res.stderr)
+            raise SystemExit(res.returncode)
+
+    remote_cmd = [
+        "env",
+        "PIDFILE=/content/preview_comfy.pid",
+        "GEN_LOG=/content/preview_comfy.log",
+        "bash",
+        "/content/watch_gen.sh",
+        "--preview-only",
+        "--port",
+        str(int(remote_port)),
+    ]
+    if skip_deps:
+        remote_cmd.append("--skip-deps")
+
+    print(f"[webui] starting ComfyUI preview bootstrap on remote 127.0.0.1:{remote_port}...", file=sys.stderr, flush=True)
+    run_attach_ssh(
+        base=base,
+        session=session,
+        remote=remote_cmd,
+        retries=2,
+        force=True,
+        out_stream=sys.stderr,
+    )
+    # Give remote sshd a moment to release the single SSH connection slot before tunneling
+    time.sleep(1.0)
+
+
+def cmd_webui(args: argparse.Namespace) -> None:
+    sdir = state_dir_for(args.state_file)
+    is_stop = bool(args.stop or args.action == "stop")
+    if is_stop:
+        rec = webui_tunnel.stop_webui_tunnel(sdir, args.session, wait_remote_release=True)
+        if rec:
+            print(f"WEBUI_STOPPED [{args.session}] pid={rec.get('pid')} port={rec.get('port')}")
+        else:
+            print(f"WEBUI_NOT_RUNNING [{args.session}]")
+        return
+
+    if args.workflow and not os.path.isfile(args.workflow):
+        raise SystemExit(f"Workflow file not found: {args.workflow}")
+
+    base = resolve_colab_cmd(args.colab)
+    sessions = parse_sessions(run_colab(base, ["sessions"]).stdout)
+    if not any(s["name"] == args.session for s in sessions):
+        raise SystemExit(
+            f"Colab session '{args.session}' is not active; start it first with "
+            f"`python scripts/colab_session.py start -s {args.session}`."
+        )
+
+    info = webui_tunnel.inspect_webui_tunnel(sdir, args.session)
+    reused = False
+    rec: dict | None = None
+
+    if info.get("state") == "running":
+        running_port = int(info["port"])
+        running_remote = int(info["remote_port"])
+        if args.port is not None and int(args.port) != running_port:
+            raise SystemExit(
+                f"WebUI tunnel for '{args.session}' is already running on 127.0.0.1:{running_port} "
+                f"(pid={info['pid']}); run `webui -s {args.session} --stop` first to change ports."
+            )
+        if int(args.remote_port) != running_remote:
+            raise SystemExit(
+                f"WebUI tunnel for '{args.session}' is already forwarding remote port {running_remote} "
+                f"(pid={info['pid']}); run `webui -s {args.session} --stop` first."
+            )
+        code, _ = webui_tunnel.http_get_loopback(
+            f"http://127.0.0.1:{running_port}/api/system_stats", timeout=3.0
+        )
+        if code == 200:
+            if args.setup:
+                print(
+                    f"[webui] ComfyUI already reachable via existing tunnel ({info['url']}); skipping --setup",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            rec = info["record"]
+            reused = True
+        else:
+            print(
+                f"[webui] existing tunnel pid={info['pid']} unhealthy (HTTP {code}); restarting",
+                file=sys.stderr,
+                flush=True,
+            )
+            webui_tunnel.stop_webui_tunnel(sdir, args.session, wait_remote_release=True)
+    elif info.get("state") == "stale":
+        webui_tunnel.stop_webui_tunnel(sdir, args.session, wait_remote_release=False)
+
+    if not reused:
+        need_setup = bool(args.setup)
+        if not need_setup:
+            print(
+                f"[webui] checking if ComfyUI is listening on remote 127.0.0.1:{args.remote_port}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            if _probe_remote_comfy(base, args.session, args.remote_port):
+                print("[webui] ComfyUI is already running on remote session.", file=sys.stderr, flush=True)
+                time.sleep(1.0)
+            else:
+                print(
+                    "[webui] ComfyUI is not listening yet; bootstrapping with --preview-only (no models)...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                need_setup = True
+
+        if need_setup:
+            _bootstrap_preview_comfy(base, args.session, args.remote_port, skip_deps=args.skip_deps)
+
+        try:
+            rec, reused = webui_tunnel.start_webui_tunnel(
+                state_dir=sdir,
+                session=args.session,
+                colab_cmd=base,
+                local_port=args.port,
+                remote_port=args.remote_port,
+                timeout=args.timeout,
+            )
+        except Exception as e:
+            raise SystemExit(str(e))
+
+    assert rec is not None
+    if args.workflow:
+        api_to_ui.prepare_and_upload_workflow(
+            args.workflow,
+            rec["url"],
+            explicit_name=args.workflow_name,
+            warn_stream=sys.stderr,
+        )
+
+    print(rec["url"])
+    if args.open:
+        webui_tunnel.open_browser(rec["url"])
 
 
 def main() -> None:
@@ -516,6 +731,50 @@ def main() -> None:
     p_att.add_argument("--log-out", help="Tee output to a local log file (for recipe.py record-timing --from-log)")
     p_att.add_argument("remote_cmd", nargs=argparse.REMAINDER)
     p_att.set_defaults(func=cmd_attach)
+
+    p_webui = sub.add_parser(
+        "webui",
+        help="Open or stop a loopback-only SSH tunnel (127.0.0.1) to ComfyUI WebUI, with optional preview setup & workflow upload",
+    )
+    p_webui.add_argument(
+        "action",
+        nargs="?",
+        choices=["start", "stop"],
+        default=None,
+        help="Optional action ('start' or 'stop'; alias for --stop)",
+    )
+    p_webui.add_argument("-s", "--session", default="comfy")
+    p_webui.add_argument("--stop", action="store_true", help="Stop only this session's local WebUI SSH tunnel")
+    p_webui.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Local loopback port (default: 8188, or auto-select a free port if 8188 is busy)",
+    )
+    p_webui.add_argument("--remote-port", type=int, default=8188, help="Remote ComfyUI port on Colab (default: 8188)")
+    p_webui.add_argument(
+        "--setup",
+        action="store_true",
+        help="Upload run_comfy.py and bootstrap ComfyUI via --preview-only (no model downloads) before tunneling",
+    )
+    p_webui.add_argument(
+        "--skip-deps",
+        action="store_true",
+        help="Pass --skip-deps when bootstrapping ComfyUI (e.g. warm session)",
+    )
+    p_webui.add_argument(
+        "--workflow",
+        default=None,
+        help="Local API-format or UI-format workflow JSON to convert (if API) and upload into ComfyUI's Workflows sidebar",
+    )
+    p_webui.add_argument(
+        "--workflow-name",
+        default=None,
+        help="Optional target name (without .json) for --workflow in ComfyUI's Workflows sidebar",
+    )
+    p_webui.add_argument("--open", action="store_true", help="Open the local WebUI URL in the default browser")
+    p_webui.add_argument("--timeout", type=float, default=45.0, help="Seconds to wait for /api/system_stats HTTP 200")
+    p_webui.set_defaults(func=cmd_webui)
 
     p_wd = sub.add_parser("_watchdog", help=argparse.SUPPRESS)
     p_wd.add_argument("-s", "--session", required=True)

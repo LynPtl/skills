@@ -9,10 +9,12 @@ Handles the entire Colab-side lifecycle in one process:
      existing env var) and signed-URL assets (`curl -fsSL` + SHA256 verify;
      transient manifest/token files deleted immediately in `try/finally`).
   3. Starts ComfyUI on 127.0.0.1:<port> (or reuses an already-listening server).
-  4. Optionally launches a detached `cloudflared` quick tunnel (`--webui`) and
-     prints `WEBUI_URL: https://...trycloudflare.com` without occupying SSH.
-  5. Submits one or more `--workflow` API JSONs sequentially in the warm session
-     and prints `FILE: <relpath>` lines once all jobs finish.
+  4. Optionally launches a detached `cloudflared` quick tunnel (`--webui`,
+     deprecated for interactive v0.50+ WebUI — prefer `colab_session.py webui`
+     loopback SSH tunnel) and prints `WEBUI_URL: https://...trycloudflare.com`.
+  5. Unless `--preview-only` / `--no-run` is set, submits one or more
+     `--workflow` API JSONs sequentially in the warm session and prints
+     `FILE: <relpath>` lines once all jobs finish.
 """
 
 import argparse
@@ -235,6 +237,12 @@ def ensure_comfy_running(comfy_dir: str, comfy_log: str, port: int, t0: float) -
 
 
 def start_webui_tunnel(port: int, tunnel_log: str, t0: float) -> None:
+    print(
+        "WARN: --webui uses trycloudflare.com quick tunnels, which frequently return HTTP 429 "
+        "on ComfyUI v0.50+ frontend assets; prefer 'python scripts/colab_session.py webui -s <session>' "
+        "(loopback SSH tunnel) instead.",
+        flush=True,
+    )
     if os.path.exists(tunnel_log):
         m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", open(tunnel_log, errors="ignore").read())
         alive = subprocess.run(["pgrep", "-f", "cloudflared tunnel"], capture_output=True).returncode == 0
@@ -332,17 +340,24 @@ def submit_and_wait(workflow_path: str, idx: int, total_n: int, port: int, clien
         return files
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Single-SSH end-to-end ComfyUI runner for Colab.")
     ap.add_argument(
         "--manifest",
         default=None,
-        help="Download manifest JSON (omit on warm-session follow-ups to skip downloads)",
+        help="Download manifest JSON (omit on warm-session follow-ups or --preview-only to skip downloads)",
     )
     ap.add_argument(
         "--workflow",
         action="append",
-        help="ComfyUI API-format workflow JSON (repeatable for batch runs; default: /content/workflow.json)",
+        help="ComfyUI API-format workflow JSON (repeatable for batch runs; default: /content/workflow.json unless --preview-only)",
+    )
+    ap.add_argument(
+        "--preview-only",
+        "--no-run",
+        dest="preview_only",
+        action="store_true",
+        help="Bootstrap and start ComfyUI on 127.0.0.1:<port>, then exit without downloading models (unless --manifest) or submitting workflows",
     )
     ap.add_argument("--comfy-dir", default="/content/ComfyUI", help="ComfyUI installation directory")
     ap.add_argument("--comfy-log", default="/content/comfy.log", help="ComfyUI server log path")
@@ -350,7 +365,11 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8188)
     ap.add_argument("--workers", type=int, default=4, help="Parallel download threads")
     ap.add_argument("--client-id", default="colab-comfyui")
-    ap.add_argument("--webui", action="store_true", help="Expose ComfyUI WebUI via a detached cloudflared quick tunnel")
+    ap.add_argument(
+        "--webui",
+        action="store_true",
+        help="(Legacy) Expose ComfyUI WebUI via a detached cloudflared quick tunnel (prefer colab_session.py webui loopback SSH)",
+    )
     ap.add_argument("--tunnel-log", default="/content/tunnel.log")
     ap.add_argument("--skip-deps", action="store_true", help="Skip uv/pip install (e.g. warm session)")
     ap.add_argument(
@@ -363,9 +382,13 @@ def main() -> None:
         action="store_true",
         help="Do not delete manifest after reading (ignored if manifest carried an HF token)",
     )
-    args = ap.parse_args()
+    return ap
 
-    workflows = args.workflow or ["/content/workflow.json"]
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+
+    workflows = [] if args.preview_only else (args.workflow or ["/content/workflow.json"])
     t0 = time.time()
 
     manifest, hf_token, hf_token_src = load_manifest_and_token(
@@ -416,6 +439,10 @@ def main() -> None:
 
     if args.webui:
         start_webui_tunnel(args.port, args.tunnel_log, t0)
+
+    if args.preview_only:
+        print(f"PREVIEW_READY port={args.port} total={time.time() - t0:.1f}s", flush=True)
+        return
 
     all_files = []
     for idx, wf in enumerate(workflows, 1):
