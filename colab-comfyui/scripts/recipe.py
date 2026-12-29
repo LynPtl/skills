@@ -15,6 +15,7 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 
 from png_workflow import inspect_workflow, load_workflow
 from resolve_civitai import parse_cookie_header, resolve_one
@@ -29,6 +30,67 @@ def default_recipes_dir() -> str:
 
 def default_outputs_dir() -> str:
     return os.environ.get("COMFY_OUTPUTS_DIR") or os.path.join(os.getcwd(), "outputs")
+
+
+def validate_node_target(spec: str) -> str:
+    target = spec.strip()
+    if "." not in target:
+        raise ValueError(f"Expected NODE.KEY (e.g. 8.text), got: {spec!r}")
+    node_id, key = target.split(".", 1)
+    if not node_id or not key or "." in key:
+        raise ValueError(f"Expected NODE.KEY (e.g. 8.text), got: {spec!r}")
+    return f"{node_id}.{key}"
+
+
+def resolve_prompt_target(wf: dict, sources: dict, explicit: str | None) -> str:
+    if explicit:
+        return validate_node_target(explicit)
+    saved = sources.get("prompt_target")
+    if isinstance(saved, str) and saved.strip():
+        return validate_node_target(saved)
+    cands = [
+        f"{nid}.text"
+        for nid, node in wf.items()
+        if isinstance(node, dict)
+        and node.get("class_type") == "CLIPTextEncode"
+        and isinstance((node.get("inputs") or {}).get("text"), str)
+    ]
+    if len(cands) == 1:
+        return cands[0]
+    raise RuntimeError(
+        "Cannot determine prompt node unambiguously; pass --prompt-target NODE.KEY "
+        "or save it with `recipe.py save --prompt-target NODE.KEY` "
+        f"(CLIPTextEncode string candidates: {cands or 'none'})."
+    )
+
+
+def load_prompt_from_draft(draft_id: int, drafts_dir: str | None) -> str:
+    root = drafts_dir or os.environ.get("COLAB_VLM_DRAFTS_DIR")
+    if not root:
+        raise RuntimeError(
+            "Pass --drafts-dir PATH or set COLAB_VLM_DRAFTS_DIR to use --prompt-from-draft."
+        )
+    if not os.path.isdir(root):
+        raise RuntimeError(f"Drafts directory not found: {root}")
+    for fn in sorted(os.listdir(root)):
+        if not fn.endswith(".jsonl"):
+            continue
+        path = os.path.join(root, fn)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.get("id") == draft_id:
+                    text = item.get("prompt")
+                    if not isinstance(text, str):
+                        raise RuntimeError(f"Draft #{draft_id} has no string 'prompt' field")
+                    return text
+    raise RuntimeError(f"Draft #{draft_id} not found in {root}")
 
 
 def validate_recipe_name(name: str) -> None:
@@ -138,6 +200,9 @@ def cmd_save(args: argparse.Namespace) -> None:
         sources["civitai"].append(parse_civitai_spec(s))
     if args.note:
         sources["note"] = args.note
+    prompt_target = getattr(args, "prompt_target", None)
+    if prompt_target:
+        sources["prompt_target"] = validate_node_target(prompt_target)
     if args.tag:
         existing = sources.get("tags") or []
         for t in args.tag:
@@ -344,20 +409,62 @@ def cmd_build(args: argparse.Namespace) -> None:
     else:
         sources = {"hf": [], "civitai": []}
 
-    seed_list = [int(x.strip()) for x in args.seed_list.split(",") if x.strip()] if args.seed_list else None
-    records = expand_workflows(
-        wf,
-        out_dir=args.out_dir,
-        prefix=args.prefix or args.name,
-        sweeps=args.sweep,
-        sets=args.set,
-        set_files=args.set_file,
-        seeds=args.count,
-        seed_list=seed_list,
-        seed_node=args.seed_node,
-        prefix_node=args.prefix_node,
-        keep_seed=args.keep_seed,
-    )
+    prompt_file = getattr(args, "prompt_file", None)
+    prompt_from_draft = getattr(args, "prompt_from_draft", None)
+    prompt_target = getattr(args, "prompt_target", None)
+    drafts_dir = getattr(args, "drafts_dir", None)
+    if prompt_file and prompt_from_draft is not None:
+        raise RuntimeError("Use either --prompt-file or --prompt-from-draft, not both.")
+
+    set_files = list(args.set_file or [])
+    tmp_dir: str | None = None
+    tmp_prompt_path: str | None = None
+    prompt_note: str | None = None
+    try:
+        if prompt_file:
+            if not os.path.isfile(prompt_file):
+                raise FileNotFoundError(prompt_file)
+            target = resolve_prompt_target(wf, sources, prompt_target)
+            set_files.append(f"{target}={prompt_file}")
+            prompt_note = f"PROMPT_INJECTED target={target} source=file ({os.path.basename(prompt_file)})"
+        elif prompt_from_draft is not None:
+            target = resolve_prompt_target(wf, sources, prompt_target)
+            draft_text = load_prompt_from_draft(prompt_from_draft, drafts_dir)
+            tmp_dir = tempfile.mkdtemp(prefix="comfy_prompt_")
+            if os.name != "nt":
+                os.chmod(tmp_dir, 0o700)
+            tmp_prompt_path = os.path.join(tmp_dir, "prompt.txt")
+            fd = os.open(tmp_prompt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                tf.write(draft_text)
+            set_files.append(f"{target}={tmp_prompt_path}")
+            prompt_note = f"PROMPT_INJECTED target={target} source=draft#{prompt_from_draft} chars={len(draft_text)}"
+
+        seed_list = [int(x.strip()) for x in args.seed_list.split(",") if x.strip()] if args.seed_list else None
+        records = expand_workflows(
+            wf,
+            out_dir=args.out_dir,
+            prefix=args.prefix or args.name,
+            sweeps=args.sweep,
+            sets=args.set,
+            set_files=set_files,
+            seeds=args.count,
+            seed_list=seed_list,
+            seed_node=args.seed_node,
+            prefix_node=args.prefix_node,
+            keep_seed=args.keep_seed,
+        )
+    finally:
+        if tmp_prompt_path and os.path.exists(tmp_prompt_path):
+            try:
+                os.remove(tmp_prompt_path)
+            except OSError:
+                pass
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if prompt_note:
+        print(prompt_note)
 
     manifest = {"hf": sources.get("hf") or [], "urls": []}
     civitai_items = sources.get("civitai") or []
@@ -425,6 +532,7 @@ def main() -> None:
     p_save.add_argument("--civitai", action="append", default=[], metavar="VERSION_ID[:SUBDIR]", help="Civitai version entry; repeatable")
     p_save.add_argument("--preview", help="Optional preview PNG path (defaults to --from if PNG)")
     p_save.add_argument("--tag", action="append", default=[], help="Optional tag; repeatable")
+    p_save.add_argument("--prompt-target", help="Default prompt input NODE.KEY (e.g. 8.text) saved into sources.json")
     p_save.add_argument("--note", help="Short human note for the recipe (any language)")
     p_save.set_defaults(func=cmd_save)
 
@@ -458,6 +566,10 @@ def main() -> None:
     p_build.add_argument("--sweep", action="append", default=[], metavar="NODE.KEY=V1,V2,...", help="Sweep axis; repeatable")
     p_build.add_argument("--set", action="append", default=[], metavar="NODE.KEY=VALUE", help="Fixed override; repeatable")
     p_build.add_argument("--set-file", action="append", default=[], metavar="NODE.KEY=PATH", help="Fixed text-file override; repeatable")
+    p_build.add_argument("--prompt-file", help="UTF-8 prompt text file injected into --prompt-target (or sources.json prompt_target); never echoed")
+    p_build.add_argument("--prompt-from-draft", type=int, help="Local colab-prompt-refiner draft ID to inject without echoing text")
+    p_build.add_argument("--prompt-target", help="Override NODE.KEY target (e.g. 8.text) for --prompt-file / --prompt-from-draft")
+    p_build.add_argument("--drafts-dir", help="Local drafts directory for --prompt-from-draft (default: env COLAB_VLM_DRAFTS_DIR)")
     p_build.add_argument("--resolve-civitai", action="store_true", help="Resolve Civitai signed URLs into manifest.json now")
     p_build.add_argument("--host", default="civitai.red")
     p_build.add_argument("--cookie-stdin", action="store_true")

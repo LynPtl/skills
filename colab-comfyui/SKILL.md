@@ -105,7 +105,7 @@ All scripts under `scripts/` are workflow- and host-agnostic (stdlib-only locall
 | `scripts/watch_gen.sh` | Colab | PID-file-tracked detached launcher + 10 s keepalive loop (`</dev/null`), safe for single-line `colab ssh`. |
 | `scripts/png_workflow.py` | Local | Extracts API-format workflow JSON from any ComfyUI PNG `tEXt` chunk (or JSON); `--inspect`, `--seed`/`--random-seed`, `--prefix`, repeatable `--set NODE.KEY=VAL` and `--set-file NODE.KEY=PATH`. |
 | `scripts/sweep.py` | Local | Expands any ComfyUI PNG or workflow JSON into a Cartesian parameter/seed grid (`wf_01..wf_NN.json` + `grid.json`) via repeatable `--sweep NODE.KEY=V1,V2,...` and `--seeds N` or `--seed-list S1,S2`. |
-| `scripts/recipe.py` | Local | Saves, lists, inspects, builds, archives, and records timings (`record-timing`) for reusable recipes and their outputs (`--recipes-dir` / `COMFY_RECIPES_DIR` paired with `--outputs-dir` / `COMFY_OUTPUTS_DIR`); enforces kebab-case naming, estimates cold/warm ETA & CU cost on `build`, and never stores signed URLs or cookies. |
+| `scripts/recipe.py` | Local | Saves, lists, inspects, builds (`--prompt-file` / `--prompt-from-draft` / `--prompt-target` without echoing prompt text), archives, and records timings (`record-timing`) for reusable recipes and their outputs (`--recipes-dir` / `COMFY_RECIPES_DIR` paired with `--outputs-dir` / `COMFY_OUTPUTS_DIR`); enforces kebab-case naming, estimates cold/warm ETA & CU cost on `build`, and never stores signed URLs or cookies. |
 | `scripts/resolve_civitai.py` | Local | Resolves Civitai `modelVersionId`s to `{dest, sha256, url}` entries in `manifest.json` via API key env or piped stdin cookies. |
 | `scripts/civitai_inspect.py` | Local | Best-effort Civitai image inspector (tRPC with REST fallback): prints prompt, params, linked resources, SHA256, and early-access/Buzz gating flags; optionally exports `sources.json` and `prompt.txt`. |
 
@@ -163,6 +163,10 @@ python scripts/recipe.py --recipes-dir <recipes-dir> record-timing <recipe-name>
 python scripts/colab_session.py stop -s comfy   # or `ttl -s comfy --minutes 5` if user opted into warm keepalive
 ```
 
+- **Prompt input modes (file, draft ID, or inline)**:
+  - **Preferred for privacy or sensitive/long creative prompts — pass a local file path or draft ID**: ask/let the user provide a local UTF-8 `prompt.txt` path (or a `colab-prompt-refiner` draft ID with `COLAB_VLM_DRAFTS_DIR` / `--drafts-dir`), and inject it with `recipe.py build --prompt-file <path>` (or `--prompt-from-draft <id>`, using `sources.json`'s `prompt_target`, explicit `--prompt-target NODE.KEY`, or `--set-file NODE.KEY=<path>`).
+  - **No-read / no-echo rule for file & draft inputs**: when the user supplies a prompt file or draft ID, **do not** open/read/print its contents (`read_file`, `cat`, `type`, `Get-Content`, `recipe.py works`, etc.). Verify generated PNG metadata using only non-content signals (character count, SHA256 hash, seed, dimensions, step count).
+  - **Direct inline prompts**: when the prompt needs no privacy/review separation, support the user pasting it directly in chat as usual (save to a temporary `prompt.txt` and pass via `--prompt-file` / `--set-file`).
 - **Batching, 1+N prototyping, and warm reuse**:
   - For brand-new prompts, run **1 image first** to verify composition/style before queuing a multi-seed batch on the same warm session (warm images run ~2x faster than the cold first image).
   - On warm-session follow-up runs, omit `--manifest` and pass `--skip-deps` (e.g. `bash /content/watch_gen.sh --skip-deps --workflow /content/wf_new.json`) to skip downloads and queue in <1 s.
