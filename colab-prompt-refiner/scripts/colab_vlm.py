@@ -65,7 +65,7 @@ MODEL_SPECS = {
     # gpu tier -> HF repo + quant keyword; filenames are resolved dynamically via list_repo_files()
     "l4": {"repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF", "quant": "Q4_K_M"},
     "a100": {"repo": "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF", "quant": "IQ4_XS"},
-    "t4": {"repo": "mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF", "quant": "Q4_K_M"},
+    "t4": {"repo": "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive", "quant": "Q4_K_M"},
 }
 DICE_DIMS = ["framing", "setting", "lighting", "texture_state", "action_mood", "medium"]
 IDEA_MUTATION_DIRECTIONS = [
