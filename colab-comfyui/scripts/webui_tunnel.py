@@ -180,16 +180,22 @@ def choose_local_port(requested: int | None, default_port: int = DEFAULT_WEBUI_P
         sock.close()
 
 
+def _is_msys_ssh(ssh_path: str | None = None) -> bool:
+    """Return True if resolved ssh.exe belongs to MSYS2 (Git for Windows) or Cygwin."""
+    resolved = ssh_path if ssh_path is not None else shutil.which("ssh")
+    if not resolved:
+        return False
+    bin_dir = os.path.dirname(resolved)
+    return any(os.path.exists(os.path.join(bin_dir, dll)) for dll in ("msys-2.0.dll", "cygwin1.dll"))
+
+
 def ssh_null_device(platform_name: str | None = None, ssh_path: str | None = None) -> str:
     """Return 'nul' for native Windows OpenSSH and '/dev/null' for POSIX or MSYS/Cygwin ssh."""
     plat = platform_name if platform_name is not None else os.name
     if plat != "nt":
         return "/dev/null"
-    resolved = ssh_path if ssh_path is not None else shutil.which("ssh")
-    if resolved:
-        bin_dir = os.path.dirname(resolved)
-        if any(os.path.exists(os.path.join(bin_dir, dll)) for dll in ("msys-2.0.dll", "cygwin1.dll")):
-            return "/dev/null"
+    if _is_msys_ssh(ssh_path):
+        return "/dev/null"
     return "nul"
 
 
@@ -210,19 +216,26 @@ def proxy_command_string(
     session: str,
     colab_cmd: list[str] | None = None,
     platform_name: str | None = None,
+    ssh_path: str | None = None,
 ) -> str:
     """Build the OpenSSH ProxyCommand string, quoting ONLY the colab binary path."""
     plat = platform_name if platform_name is not None else os.name
+    is_msys = plat == "nt" and _is_msys_ssh(ssh_path)
     if colab_cmd:
         base = list(colab_cmd)
     else:
         cand = os.environ.get("COLAB_CLI") or shutil.which("colab") or "colab"
-        if plat == "nt" and cand.lower().endswith((".cmd", ".bat")):
+        if plat == "nt" and cand.lower().endswith((".cmd", ".bat")) and not is_msys:
             base = ["cmd.exe", "/c", cand]
         else:
             base = [cand]
 
     if plat == "nt":
+        if is_msys and len(base) >= 3 and base[0].lower() in ("cmd", "cmd.exe") and base[1].lower() == "/c":
+            # MSYS2/Cygwin ssh executes ProxyCommand through its POSIX shell, where
+            # automatic path conversion rewrites `/c` to `C:/` and breaks cmd.exe
+            # (e.g. `'olab.cmd' is not recognized`). Invoke the .cmd/.bat directly.
+            base = base[2:]
         parts: list[str] = []
         if len(base) >= 3 and base[0].lower() in ("cmd", "cmd.exe") and base[1].lower() == "/c":
             parts.append(base[0].replace("\\", "/"))
@@ -262,7 +275,9 @@ def build_tunnel_cmd(
     ssh_path: str | None = None,
     key_args: list[str] | None = None,
 ) -> list[str]:
-    proxy = proxy_command_string(session, colab_cmd=colab_cmd, platform_name=platform_name)
+    proxy = proxy_command_string(
+        session, colab_cmd=colab_cmd, platform_name=platform_name, ssh_path=ssh_path
+    )
     null_dev = ssh_null_device(platform_name=platform_name, ssh_path=ssh_path)
     cmd = [
         "ssh",

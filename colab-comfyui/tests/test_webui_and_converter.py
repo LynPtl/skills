@@ -442,6 +442,52 @@ class TestWebuiTunnelBuilderAndLifecycle(unittest.TestCase):
         proxy_opt = next(a for a in cmd_posix if a.startswith("ProxyCommand="))
         self.assertEqual(proxy_opt, 'ProxyCommand="/usr/local/bin/colab" ssh --proxy-mode -s comfy')
 
+    def test_proxy_command_msys_bypasses_cmd_wrapper_for_batch_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            msys_ssh = os.path.join(td, "ssh.exe")
+            open(msys_ssh, "w").close()
+            open(os.path.join(td, "msys-2.0.dll"), "w").close()
+
+            # Pre-wrapped ["cmd.exe", "/c", "...colab.cmd"] must drop cmd.exe /c under MSYS ssh
+            proxy_msys = webui_tunnel.proxy_command_string(
+                session="comfy",
+                colab_cmd=["cmd.exe", "/c", r"C:\Users\demo\bin\colab.cmd"],
+                platform_name="nt",
+                ssh_path=msys_ssh,
+            )
+            self.assertEqual(
+                proxy_msys,
+                '"C:/Users/demo/bin/colab.cmd" ssh --proxy-mode -s comfy',
+            )
+            self.assertNotIn("cmd.exe", proxy_msys.lower())
+
+            # Default resolution via COLAB_CLI must also avoid cmd.exe /c under MSYS ssh
+            with mock.patch.dict(os.environ, {"COLAB_CLI": r"C:\Users\demo\bin\colab.cmd"}):
+                proxy_msys_env = webui_tunnel.proxy_command_string(
+                    session="comfy",
+                    colab_cmd=None,
+                    platform_name="nt",
+                    ssh_path=msys_ssh,
+                )
+            self.assertEqual(
+                proxy_msys_env,
+                '"C:/Users/demo/bin/colab.cmd" ssh --proxy-mode -s comfy',
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            native_ssh = os.path.join(td, "ssh.exe")
+            open(native_ssh, "w").close()
+            proxy_native = webui_tunnel.proxy_command_string(
+                session="comfy",
+                colab_cmd=["cmd.exe", "/c", r"C:\Users\demo\bin\colab.cmd"],
+                platform_name="nt",
+                ssh_path=native_ssh,
+            )
+            self.assertEqual(
+                proxy_native,
+                'cmd.exe /c "C:/Users/demo/bin/colab.cmd" ssh --proxy-mode -s comfy',
+            )
+
     def test_windows_pid_check_never_calls_os_kill(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows-specific PID check test")

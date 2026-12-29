@@ -128,19 +128,6 @@ def _colab_ssh_key_args() -> list[str]:
     return []
 
 
-def _ssh_null_device() -> str:
-    # Native Windows OpenSSH wants `nul`, while MSYS/Cygwin ssh (Git for Windows)
-    # treats `nul` as a regular file and writes ./nul.
-    if os.name != "nt":
-        return os.devnull
-    ssh_path = shutil.which("ssh")
-    if ssh_path:
-        bin_dir = os.path.dirname(ssh_path)
-        if any(os.path.exists(os.path.join(bin_dir, d)) for d in ("msys-2.0.dll", "cygwin1.dll")):
-            return "/dev/null"
-    return os.devnull
-
-
 def _ssh_is_msys() -> bool:
     # Git for Windows (MSYS2) ssh lives next to msys-2.0.dll; cygwin1.dll marks Cygwin ssh.
     ssh_path = shutil.which("ssh")
@@ -150,13 +137,23 @@ def _ssh_is_msys() -> bool:
     return any(os.path.exists(os.path.join(bin_dir, d)) for d in ("msys-2.0.dll", "cygwin1.dll"))
 
 
+def _ssh_null_device() -> str:
+    # Native Windows OpenSSH wants `nul`, while MSYS/Cygwin ssh (Git for Windows)
+    # treats `nul` as a regular file and writes ./nul.
+    if os.name != "nt":
+        return os.devnull
+    if _ssh_is_msys():
+        return "/dev/null"
+    return os.devnull
+
+
 def _proxy_command_string(session: str) -> str:
     argv = resolve_colab_cmd() + ["ssh", "--proxy-mode", "-s", session]
     if os.name == "nt":
         if _ssh_is_msys() and len(argv) >= 3 and argv[0].lower() in ("cmd", "cmd.exe") and argv[1].lower() == "/c":
-            # MSYS/Cygwin ssh spawns ProxyCommand through its own shell, where
-            # `cmd.exe /c <path>.cmd` gets mangled (`'olab.CMD' is not recognized`);
-            # invoking the .cmd path directly with forward slashes works.
+            # MSYS2/Cygwin ssh executes ProxyCommand through its POSIX shell, where
+            # automatic path conversion rewrites `/c` to `C:/` and breaks cmd.exe
+            # (e.g. `'olab.cmd' is not recognized`). Invoke the .cmd/.bat directly.
             argv = argv[2:]
         # Git for Windows' ssh runs ProxyCommand through bash, which eats
         # unquoted backslashes; forward slashes work for cmd.exe too.

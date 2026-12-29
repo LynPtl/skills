@@ -20,7 +20,7 @@ if SCRIPTS_DIR not in sys.path:
 
 import colab_vlm  # noqa: E402
 import remote_bundle  # noqa: E402
-from cpr import colab_io, config, drafts, prompting, session_cmds  # noqa: E402
+from cpr import colab_io, config, drafts, prompting, session_cmds, tunnel  # noqa: E402
 
 
 class TestPromptCleaningAndParsing(unittest.TestCase):
@@ -361,6 +361,21 @@ class TestRemoteBundleAndCLI(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res_remote.returncode, 0, res_remote.stderr)
+
+    def test_proxy_command_msys_bypasses_cmd_wrapper(self):
+        with mock.patch.object(tunnel.os, "name", "nt"), mock.patch.object(
+            tunnel, "resolve_colab_cmd", return_value=["cmd.exe", "/c", r"C:\Users\demo\bin\colab.cmd"]
+        ):
+            with mock.patch.object(tunnel, "_ssh_is_msys", return_value=True):
+                self.assertEqual(
+                    tunnel._proxy_command_string("vlm"),
+                    "C:/Users/demo/bin/colab.cmd ssh --proxy-mode -s vlm",
+                )
+            with mock.patch.object(tunnel, "_ssh_is_msys", return_value=False):
+                self.assertEqual(
+                    tunnel._proxy_command_string("vlm"),
+                    "cmd.exe /c C:/Users/demo/bin/colab.cmd ssh --proxy-mode -s vlm",
+                )
 
 
 if __name__ == "__main__":
