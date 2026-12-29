@@ -11,7 +11,7 @@ Run ComfyUI headless on a Colab GPU session and generate images through its HTTP
 
 Run these once on each new host or account before the first generation:
 
-1. **Colab CLI** — install with `uv tool install google-colab-cli` (or `pip install google-colab-cli`) and verify `colab --help` works. The first `colab sessions` / `colab usage` triggers the OAuth consent flow in a browser; the token is cached afterward. Never run `colab drivemount`, `colab auth`, or `colab repl` non-interactively from an agent — they require a human at a TTY.
+1. **Colab CLI** — install with `uv tool install google-colab-cli` (or `pip install google-colab-cli`) and verify `colab --help` works. The first `colab sessions` / `colab usage` prints an authorization URL and waits at `input()` for you to **paste the authorization code back in the terminal** (human TTY copy-paste flow; agents without a TTY will hit EOF); the token is cached afterward. Never run `colab drivemount`, `colab auth`, or `colab repl` non-interactively from an agent — they require a human at a TTY.
 2. **SSH key for `colab ssh`** — ensure `~/.ssh/id_ed25519.pub` (or `~/.ssh/id_ecdsa.pub`) exists. If only the private key is present, derive the public key:
    `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub`
    A runtime allows only one active `colab ssh` connection at a time.
@@ -165,7 +165,7 @@ python scripts/colab_session.py stop -s comfy   # or `ttl -s comfy --minutes 5` 
 - **Batching, 1+N prototyping, and warm reuse**:
   - For brand-new prompts, run **1 image first** to verify composition/style before queuing a multi-seed batch on the same warm session (warm images run ~2x faster than the cold first image).
   - On warm-session follow-up runs, omit `--manifest` and pass `--skip-deps` (e.g. `bash /content/watch_gen.sh --skip-deps --workflow /content/wf_new.json`) to skip downloads and queue in <1 s.
-- **Interactive WebUI via loopback SSH (recommended)**:
+- **Interactive WebUI via loopback SSH (recommended)** — **OFF by default**; start only when the user asks to inspect or edit a workflow visually:
   ```bash
   # Start ComfyUI (no model downloads / no generation) + open 127.0.0.1 tunnel + load a recipe workflow
   python scripts/colab_session.py webui -s comfy --setup --workflow <path-to-workflow.json>

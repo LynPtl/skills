@@ -29,6 +29,11 @@ def _log(msg: str) -> None:
     print(f"[webui] {msg}", file=sys.stderr, flush=True)
 
 
+def _is_unnamed_session(session: str | None) -> bool:
+    s = (session or "").strip()
+    return not s or s == "?"
+
+
 def _safe_session_slug(session: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", (session or "comfy").strip())
     return slug or "comfy"
@@ -304,6 +309,8 @@ def wait_tunnel_ready(pid: int, port: int, timeout: float = 45.0) -> tuple[bool,
 
 
 def inspect_webui_tunnel(state_dir: str, session: str) -> dict:
+    if _is_unnamed_session(session):
+        return {"state": "stopped"}
     rec_path = webui_record_path(state_dir, session)
     rec = read_json(rec_path)
     if not rec:
@@ -351,6 +358,8 @@ def stop_webui_tunnel(
     wait_remote_release: bool = False,
 ) -> dict | None:
     """Stop only this session's local WebUI tunnel and remove its state/log files."""
+    if _is_unnamed_session(session):
+        return None
     rec_path = webui_record_path(state_dir, session)
     log_path = webui_log_path(state_dir, session)
     rec = read_json(rec_path)

@@ -163,7 +163,8 @@ def format_eta(seconds: float) -> str:
 
 
 def parse_run_log_timings(log_path: str, warm_only: bool = False) -> dict:
-    raw = open(log_path, "r", encoding="utf-8", errors="ignore").read()
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+        raw = f.read()
     # If watch_gen.sh dumped the full /content/gen.log after `=== DONE ===`,
     # parse only the final canonical snapshot to avoid duplicates from retries/ticks.
     txt = raw.rsplit("=== DONE ===", 1)[-1] if "=== DONE ===" in raw else raw
@@ -211,7 +212,8 @@ def cmd_record_timing(args: argparse.Namespace) -> None:
     src_path = os.path.join(rdir, "sources.json")
     if not os.path.isfile(src_path):
         raise RuntimeError(f"Recipe '{args.name}' sources.json not found in {rdir}")
-    sources = json.load(open(src_path, "r", encoding="utf-8"))
+    with open(src_path, "r", encoding="utf-8") as f:
+        sources = json.load(f)
 
     bmap = get_benchmarks(sources)
     gpu_key = (args.gpu or next(iter(bmap), None) or "T4").upper()
@@ -253,7 +255,8 @@ def cmd_list(args: argparse.Namespace) -> None:
         src_path = os.path.join(args.recipes_dir, name, "sources.json")
         hf_n, civ_n, note, bench_s = 0, 0, "", "-"
         if os.path.exists(src_path):
-            s = json.load(open(src_path, "r", encoding="utf-8"))
+            with open(src_path, "r", encoding="utf-8") as f:
+                s = json.load(f)
             hf_n = len(s.get("hf") or [])
             civ_n = len(s.get("civitai") or [])
             note = s.get("note") or ""
@@ -280,7 +283,8 @@ def cmd_show(args: argparse.Namespace) -> None:
     src_path = os.path.join(rdir, "sources.json")
     if os.path.exists(src_path):
         print("=== sources.json ===")
-        print(open(src_path, "r", encoding="utf-8").read().strip())
+        with open(src_path, "r", encoding="utf-8") as f:
+            print(f.read().strip())
     works = list_work_files(args.outputs_dir, args.name)
     print(f"=== works ({len(works)}) ===")
     for p in works[:10]:
@@ -334,7 +338,11 @@ def cmd_build(args: argparse.Namespace) -> None:
     rdir = os.path.join(args.recipes_dir, args.name)
     wf = load_workflow(os.path.join(rdir, "workflow.json"))
     src_path = os.path.join(rdir, "sources.json")
-    sources = json.load(open(src_path, "r", encoding="utf-8")) if os.path.exists(src_path) else {"hf": [], "civitai": []}
+    if os.path.exists(src_path):
+        with open(src_path, "r", encoding="utf-8") as f:
+            sources = json.load(f)
+    else:
+        sources = {"hf": [], "civitai": []}
 
     seed_list = [int(x.strip()) for x in args.seed_list.split(",") if x.strip()] if args.seed_list else None
     records = expand_workflows(

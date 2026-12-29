@@ -20,7 +20,7 @@ Headless abliterated VLM (`llama-server` on VM-local `127.0.0.1:9931`) on Google
 
 1. **`colab` CLI**:
    - Install with `uv tool install google-colab-cli` (or `pip install google-colab-cli`) and verify `colab --help`.
-   - First `colab sessions` / `colab usage` runs browser OAuth and caches credentials.
+   - First `colab sessions` / `colab usage` prints an authorization URL and waits at `input()` for pasting the authorization code back in a terminal (human TTY required; agents without a TTY will hit EOF), then caches credentials.
    - Never invoke interactive `colab auth`, `colab drivemount`, or `colab repl` from an agent.
 2. **OpenSSH `ssh` & key pair**:
    - Ensure `ssh` is on `PATH` and `~/.ssh/id_ed25519` + `.pub` (or `id_ecdsa`) exist.
@@ -40,7 +40,7 @@ Headless abliterated VLM (`llama-server` on VM-local `127.0.0.1:9931`) on Google
 ## Agent Workflow
 
 1. Run `status` first when session state is unknown.
-2. If stopped, inform the user a GPU will be requested (default `l4`, ~17.5 GB pull; auto-falls back to `t4` 9B on capacity error) and run `up` after confirmation.
+2. If stopped, inform the user a GPU will be requested (default `l4`, ~17.5 GB pull; auto-falls back to `t4` 9B on capacity error — accounts without L4 quota/entitlement can pass `--gpu t4` directly to skip the failed L4 probe) and run `up` after confirmation.
 3. Call `ask` for image reverse-prompting or multi-turn Chinese edits (`--reset` when switching to an unrelated image); display the English prompt between `<<<PROMPT_START>>>` and `<<<PROMPT_END>>>`.
 4. Call `idea` for brainstorming or mutating drafts ("没灵感 / 吐几条 / 基于第 N 条裂变"); after 8–15 ideas, suggest `down` and offline `draft` browsing.
 5. For direct browser chat, run `webui` after `up` and return `http://127.0.0.1:<port>`; stop via `webui --stop` or `down`.

@@ -69,15 +69,38 @@ def kill_tree(pid: int) -> None:
             pass
 
 
+DEFAULT_COLAB_TIMEOUTS: dict[str, int] = {
+    "sessions": 60,
+    "usage": 60,
+    "stop": 180,
+    "upload": 180,
+    "new": 180,
+}
+
+
+def default_timeout_for(args: list[str]) -> int:
+    subcmd = args[0] if args else ""
+    return DEFAULT_COLAB_TIMEOUTS.get(subcmd, 120)
+
+
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def run_colab(base_cmd: list[str], args: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
-    if timeout is None:
-        return subprocess.run(base_cmd + args, capture_output=True, text=True)
+    effective_timeout = default_timeout_for(args) if timeout is None else timeout
     kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
     if os.name != "nt":
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(base_cmd + args, **kwargs)
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(timeout=effective_timeout)
         return subprocess.CompletedProcess(base_cmd + args, proc.returncode, out, err)
     except subprocess.TimeoutExpired:
         kill_tree(proc.pid)
@@ -157,7 +180,7 @@ def format_status_strip(sessions: list[dict], usage: dict, state: dict, focus: s
 
     target = next((s for s in sessions if focus and s["name"] == focus), sessions[0])
     extra = f"（另有 {len(sessions) - 1} 个会话）" if len(sessions) > 1 else ""
-    st = state.get("sessions", {}).get(target["name"], {})
+    st = state.get("sessions", {}).get(target["name"], {}) if target["name"] != "?" else {}
     ttl_part = ""
     exp = st.get("ttl_expires_at")
     if exp and exp > time.time():
@@ -189,7 +212,16 @@ def cmd_start(args: argparse.Namespace) -> None:
             except subprocess.TimeoutExpired:
                 print(f"L4_TIMEOUT_{args.try_l4}s, falling back to T4", file=sys.stderr)
         if not started:
-            res = run_colab(base, ["new", "-s", args.session, "--gpu", args.gpu])
+            new_timeout = default_timeout_for(["new"])
+            try:
+                res = run_colab(base, ["new", "-s", args.session, "--gpu", args.gpu], timeout=new_timeout)
+            except subprocess.TimeoutExpired:
+                print(
+                    f"ERROR: `colab new -s {args.session} --gpu {args.gpu}` timed out after {new_timeout}s. "
+                    "Check `colab sessions` and stop any unnamed/orphan endpoint (`colab stop -s <id>`) before retrying.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
             if res.returncode != 0:
                 sys.stderr.write(res.stdout + res.stderr)
                 raise SystemExit(res.returncode)
@@ -222,14 +254,17 @@ def cmd_status(args: argparse.Namespace) -> None:
     usage = parse_usage(u_res.stdout)
     seen_names = set()
     for s in sessions:
-        seen_names.add(s["name"])
-        st = state["sessions"].get(s["name"], {})
+        is_unnamed = s["name"] == "?"
+        if not is_unnamed:
+            seen_names.add(s["name"])
+        st = {} if is_unnamed else state["sessions"].get(s["name"], {})
         exp = st.get("ttl_expires_at")
         ttl_s = f" ttl={datetime.datetime.fromtimestamp(exp).strftime('%H:%M:%S')}" if exp and exp > time.time() else ""
         print(f"  [{s['name']}] {s['hardware']} ({s['id']}){ttl_s}")
-        w_info = webui_tunnel.inspect_webui_tunnel(sdir, s["name"])
-        print(f"    {webui_tunnel.format_webui_status(w_info)}")
-    if args.session and args.session not in seen_names:
+        if not is_unnamed:
+            w_info = webui_tunnel.inspect_webui_tunnel(sdir, s["name"])
+            print(f"    {webui_tunnel.format_webui_status(w_info)}")
+    if args.session and args.session != "?" and args.session not in seen_names:
         w_info = webui_tunnel.inspect_webui_tunnel(sdir, args.session)
         if w_info.get("state") in ("running", "stale"):
             print(f"  [{args.session}] {webui_tunnel.format_webui_status(w_info)}")
@@ -242,23 +277,39 @@ def cmd_stop(args: argparse.Namespace) -> None:
     sdir = state_dir_for(args.state_file)
     sessions_before = parse_sessions(run_colab(base, ["sessions"]).stdout)
 
-    targets = [s["name"] for s in sessions_before] if args.all else [args.session]
+    if args.all:
+        targets: list[tuple[str, str | None]] = [(s["name"], s["id"]) for s in sessions_before]
+    else:
+        matched = [s for s in sessions_before if s["name"] == args.session or s["id"] == args.session]
+        targets = [(s["name"], s["id"]) for s in matched] if matched else [(args.session, None)]
+
     stopped = []
-    for name in targets:
-        stopped_tunnel = webui_tunnel.stop_webui_tunnel(sdir, name, wait_remote_release=True)
-        if stopped_tunnel:
-            print(
-                f"WEBUI_STOPPED [{name}] pid={stopped_tunnel.get('pid')} port={stopped_tunnel.get('port')}"
-            )
-        entry = state["sessions"].get(name, {})
-        cancel_ttl_entry(entry)
-        if any(s["name"] == name for s in sessions_before):
-            res = run_colab(base, ["stop", "-s", name])
+    for name, sess_id in targets:
+        is_unnamed = not name or name == "?"
+        if not is_unnamed:
+            stopped_tunnel = webui_tunnel.stop_webui_tunnel(sdir, name, wait_remote_release=True)
+            if stopped_tunnel:
+                print(
+                    f"WEBUI_STOPPED [{name}] pid={stopped_tunnel.get('pid')} port={stopped_tunnel.get('port')}"
+                )
+            entry = state["sessions"].get(name, {})
+            cancel_ttl_entry(entry)
+        else:
+            entry = {}
+
+        if sess_id is not None:
+            stop_id = sess_id if is_unnamed else name
+            res = run_colab(base, ["stop", "-s", stop_id])
+            if res.returncode != 0 and sess_id and stop_id != sess_id:
+                res = run_colab(base, ["stop", "-s", sess_id])
+            display_name = sess_id if is_unnamed else name
             if res.returncode == 0:
-                stopped.append((name, entry.get("started_at"), entry.get("start_balance")))
+                stopped.append((display_name, entry.get("started_at"), entry.get("start_balance")))
             else:
                 sys.stderr.write(res.stdout + res.stderr)
-        state["sessions"].pop(name, None)
+
+        if not is_unnamed:
+            state["sessions"].pop(name, None)
 
     save_state(args.state_file, state)
     sessions_after = parse_sessions(run_colab(base, ["sessions"]).stdout)
@@ -337,22 +388,30 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
         return  # Renewed or manually stopped
 
     base = resolve_colab_cmd(args.colab)
-    webui_tunnel.stop_webui_tunnel(state_dir_for(args.state_file), args.session, wait_remote_release=False)
+    sdir = state_dir_for(args.state_file)
+    webui_tunnel.stop_webui_tunnel(sdir, args.session, wait_remote_release=False)
     sessions_before = parse_sessions(run_colab(base, ["sessions"]).stdout)
-    if not any(s["name"] == args.session for s in sessions_before):
+    receipt = os.path.join(sdir, "last_autostop.txt")
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    matched = next((s for s in sessions_before if s["name"] == args.session), None)
+    if matched is None:
         state["sessions"].pop(args.session, None)
         save_state(args.state_file, state)
+        with open(receipt, "w", encoding="utf-8") as f:
+            f.write(
+                f"{now_str} | already-gone [{args.session}] | ttl expired after session disappeared (reclaimed/stopped externally)\n"
+            )
         return
 
-    run_colab(base, ["stop", "-s", args.session])
+    res = run_colab(base, ["stop", "-s", args.session])
+    if res.returncode != 0 and matched.get("id") and matched["id"] != args.session:
+        run_colab(base, ["stop", "-s", matched["id"]])
     usage_after = parse_usage(run_colab(base, ["usage"]).stdout)
     started_at = entry.get("started_at")
     start_bal = entry.get("start_balance")
     state["sessions"].pop(args.session, None)
     save_state(args.state_file, state)
 
-    receipt = os.path.join(os.path.dirname(args.state_file), "last_autostop.txt")
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     spent_s = (
         f"{max(0.0, start_bal - usage_after['balance']):.2f} CU"
         if start_bal is not None and usage_after.get("balance") is not None
@@ -682,6 +741,7 @@ def cmd_webui(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    configure_stdio()
     ap = argparse.ArgumentParser(description="Host-independent Colab session lifecycle & TTL manager.")
     ap.add_argument("--colab", help="Path to colab executable/wrapper (default: COLAB_CLI env or `colab` on PATH)")
     ap.add_argument("--state-file", default=default_state_file(), help="Local session state JSON path")
