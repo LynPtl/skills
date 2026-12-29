@@ -7,6 +7,27 @@ description: "Run headless ComfyUI on a Google Colab GPU session via the Colab C
 
 Run ComfyUI headless on a Colab GPU session and generate images through its HTTP API. All bundled scripts in `scripts/` are host-agnostic (stdlib-only locally; zero dependency on any specific agent harness or scheduler).
 
+## Host prerequisites (one-time initialization)
+
+Run these once on each new host or account before the first generation:
+
+1. **Colab CLI** — install with `uv tool install google-colab-cli` (or `pip install google-colab-cli`) and verify `colab --help` works. The first `colab sessions` / `colab usage` triggers the OAuth consent flow in a browser; the token is cached afterward. Never run `colab drivemount`, `colab auth`, or `colab repl` non-interactively from an agent — they require a human at a TTY.
+2. **SSH key for `colab ssh`** — ensure `~/.ssh/id_ed25519.pub` (or `~/.ssh/id_ecdsa.pub`) exists. If only the private key is present, derive the public key:
+   `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub`
+   A runtime allows only one active `colab ssh` connection at a time.
+3. **Working directories** — keep personal recipes/outputs outside the skill repo and pass them explicitly (or set env vars): `mkdir -p <recipes-dir> <outputs-dir>`, `COMFY_RECIPES_DIR=<recipes-dir>`, `COMFY_OUTPUTS_DIR=<outputs-dir>`. Session state defaults to `~/.cache/colab-comfyui/sessions.json` (`COLAB_COMFY_STATE_DIR` overrides).
+4. **Civitai API key (for auth-gated/NSFW models and LoRAs)** — create one at https://civitai.red/user/account/security and export it locally (never commit it or store it in recipes/sources):
+   ```bash
+   export CIVITAI_API_KEY=...          # bash/zsh
+   $env:CIVITAI_API_KEY = "..."        # PowerShell
+   ```
+   On Windows, persist it for future processes with:
+   `[Environment]::SetEnvironmentVariable('CIVITAI_API_KEY', '<key>', 'User')`
+   Use `--api-key-env CIVITAI_API_KEY` with `resolve_civitai.py`, `civitai_inspect.py`, or `recipe.py build --resolve-civitai`. If no key is available or an endpoint needs a web session (Early Access / Supporter-only), fall back to cookies from a logged-in browser:
+   `orca browser cookie get --json --url https://civitai.red | python scripts/resolve_civitai.py --cookie-json-stdin -v <versionId>[:subdir] --manifest manifest.json`
+   Pipe cookies via stdin; never write them to disk or commit them.
+5. **Smoke check** — `python scripts/colab_session.py status -s comfy` should print the status strip with no active session; every script's `--help` should run.
+
 ## 0. Session lifecycle, isolation, and cost visibility
 
 Use `scripts/colab_session.py` to manage sessions cleanly without relying on external host schedulers:
@@ -59,7 +80,7 @@ ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub
 
 - NSFW and restricted Civitai models return `307 /login?reason=download-auth` or `401` anonymously. Do not assume HF mirrors of Civitai creators are open — many are gated (`401 GatedRepoError`).
 - **Fast datacenter download pattern**:
-  1. Pass `--api-key-env CIVITAI_API_KEY` (recommended) or pipe browser cookies directly via stdout into `--cookie-stdin` / `--cookie-json-stdin` (avoid writing cookies to disk; if a temp file is unavoidable, delete it immediately and never commit it) when running `scripts/resolve_civitai.py` or `recipe.py build --resolve-civitai`.
+  1. Create the API key at https://civitai.red/user/account/security (one-time; see Host prerequisites) and pass `--api-key-env CIVITAI_API_KEY` (recommended), or pipe browser cookies directly via stdout into `--cookie-stdin` / `--cookie-json-stdin` (avoid writing cookies to disk; if a temp file is unavoidable, delete it immediately and never commit it) when running `scripts/resolve_civitai.py` or `recipe.py build --resolve-civitai`.
   2. Upload `manifest.json` via `colab_session.py upload-manifest` (cross-platform: uploads to `/content/manifest.json` and immediately deletes the local copy). On Colab, `run_comfy.py` deletes `/content/manifest.json` in a `try/finally` block right after reading it, downloads all URLs in parallel via `curl -fsSL`, and verifies SHA256.
 
 ## 4. Bundled reusable scripts (`scripts/`) & API workflow
