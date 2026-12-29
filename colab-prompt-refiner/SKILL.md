@@ -51,16 +51,16 @@ Headless abliterated VLM (`llama-server` on VM-local `127.0.0.1:9931`) on Google
 Run from any cwd (`python <skill>/scripts/colab_vlm.py <subcommand>`):
 
 ```bash
-python scripts/colab_vlm.py status
-python scripts/colab_vlm.py up [--gpu l4|t4|a100] [--no-vision] [--hf-token-env NAME]
-python scripts/colab_vlm.py ask --image ./ref.jpg "反推这套画面的英文提示词"
-python scripts/colab_vlm.py ask --image ./ref.jpg --remix "保留构图，做原创混血"
-python scripts/colab_vlm.py ask "把光线改成冷色调雨夜，其他保持不变"
-python scripts/colab_vlm.py ask --reset --image ./new_ref.jpg "换一张图重新反推"
-python scripts/colab_vlm.py idea [--count 8] [--theme "雨夜霓虹"] [--from-draft 12] [--save|--no-save]
-python scripts/colab_vlm.py draft list | get <ID> | copy <ID>
-python scripts/colab_vlm.py webui [--port 9944] [--open] | --stop
-python scripts/colab_vlm.py down
+python <skill>/scripts/colab_vlm.py status
+python <skill>/scripts/colab_vlm.py up [--gpu l4|t4|a100] [--no-vision] [--hf-token-env <ENV>]
+python <skill>/scripts/colab_vlm.py ask --image <PATH> "<instruction>"                 # reverse-prompt
+python <skill>/scripts/colab_vlm.py ask --image <PATH> --remix "<instruction>"         # keep pose/comp, remix style
+python <skill>/scripts/colab_vlm.py ask "<follow-up edit>"                             # multi-turn (omit --image)
+python <skill>/scripts/colab_vlm.py ask --reset --image <PATH> "<instruction>"         # new unrelated image
+python <skill>/scripts/colab_vlm.py idea [--count <N>] [--theme "<TEXT>"] [--from-draft <ID>] [--save|--no-save]  # default: count 8, --save
+python <skill>/scripts/colab_vlm.py draft list | get <ID> | copy <ID>
+python <skill>/scripts/colab_vlm.py webui [--port <PORT>] [--open] | --stop            # default port 9931
+python <skill>/scripts/colab_vlm.py down
 ```
 
 **stdout/stderr contract**:
