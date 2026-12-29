@@ -14,7 +14,7 @@ pt / LynPtl 的 agent skills 仓库。每个 skill 占一个独立目录，遵�
 ## 已有 skills
 
 - [colab-comfyui](colab-comfyui/SKILL.md) — 通过 Colab CLI 在 Google Colab GPU 上无头运行 ComfyUI 并调用 HTTP API 生图：支持 HF / Civitai 模型与 LoRA 下载、SDXL / Flux / Krea / MOSS API workflow、参数网格 sweep、recipe 管理、CU 计费与 TTL 自动关机，支持 `HF_TOKEN` 与 `CIVITAI_API_KEY` 安全透传。
-- [colab-prompt-refiner](colab-prompt-refiner/SKILL.md) — 通过 Colab CLI 在 Google Colab GPU 上无头运行 abliterated VLM（`llama-server`），用于参考图反推、中文多轮润色 ComfyUI（Flux / HunyuanVideo / Wan）英文自然语言提示词、掷骰批量吐词与裂变、离线灵感池管理，并支持仅绑定 `127.0.0.1` 的本机 WebUI 隧道、25 分钟远端空闲看门狗与 `HF_TOKEN` 安全透传（不挂 Drive、不开公网穿透；架构与隧道细节见 [references/internals.md](colab-prompt-refiner/references/internals.md)）。
+- [colab-prompt-refiner](colab-prompt-refiner/SKILL.md) — 通过 Colab CLI 在 Google Colab GPU 上无头运行视觉语言模型（`llama-server` VLM），用于参考图反推、中文多轮润色 ComfyUI（Flux / HunyuanVideo / Wan）英文自然语言提示词、掷骰批量吐词与裂变、离线灵感池管理，并支持仅绑定 `127.0.0.1` 的本机 WebUI 隧道、25 分钟远端空闲看门狗与 `HF_TOKEN` 安全透传（不挂 Drive、不开公网穿透；架构与隧道细节见 [references/internals.md](colab-prompt-refiner/references/internals.md)）。
 
 ## 通用前置准备（Colab 类 skill）
 
